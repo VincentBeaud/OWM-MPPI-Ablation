@@ -1,0 +1,26 @@
+# Frozen successful DirectMPPI profile, copied from Parameter Tuning 1.
+seed = 0
+steps = 20000
+horizon = 64
+candidates = 128
+temperature = 0.3
+chunk = 8
+env_config = "reward.toml"
+start_radius_range_m = [100.0, 225.0]
+target_port = "harmony_forward_pma2"
+
+# Tuned noise scales; these are not specified by the paper.
+force_std = 800.0
+torque_std = 1000.0
+noise_hold_steps = 8
+noise_distance_scale_m = 20.0
+noise_min_scale = 0.03
+noise_close_in_min_scale = 0.1
+stagnation_window_steps = 200
+stagnation_progress_threshold_m = 0.25
+stagnation_min_distance_m = 5.0
+stagnation_escape_distance_m = 1.0
+stagnation_escape_weight = 3.0
+initial_action = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+[initial_state]

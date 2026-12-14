@@ -1,0 +1,1773 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 5575700..b82fd5d 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -11,7 +11,7 @@ requires-python = ">=3.11"
+ # cheaper than diagnosing that.
+ dependencies = [
+     "astrojax>=0.8.0",
+-    "jax[cuda13]>=0.4.30",
++    "jax[cuda12]>=0.4.30",
+     "gymnasium>=1.0",
+     "numpy>=1.26",
+     "pydantic>=2.0",
+diff --git a/src/owm_envs/envs/common/config.py b/src/owm_envs/envs/common/config.py
+index f1bfee0..39b1e43 100644
+--- a/src/owm_envs/envs/common/config.py
++++ b/src/owm_envs/envs/common/config.py
+@@ -15,11 +15,11 @@ from __future__ import annotations
+ import math
+ import warnings
+ from pathlib import Path
+-from typing import Any
++from typing import Any, Self
+ 
+ import numpy as np
+ import yaml
+-from pydantic import Field, field_validator
++from pydantic import Field, field_validator, model_validator
+ 
+ from ...core.models import ConfigModel
+ from .docking_ports import DockPort, port_target_rows, resolve_port_entries
+@@ -161,7 +161,7 @@ class DockConfig(ConfigModel):
+ 
+ 
+ class RewardWeights(ConfigModel):
+-    """Weights for the reward's four shaped error terms and three events.
++    """Weights for shaped error, shaping, and event terms in the reward.
+ 
+     The four shaped terms are negative so `docking_reward` is a plain weighted
+     sum against non-negative errors, with no negation at the call site. Their
+@@ -277,15 +277,19 @@ class RewardWeights(ConfigModel):
+     # 2.0/225 = 0.0089, which covers the velocity cost on its own.
+     #
+     # It does NOT participate in the "four weights sum to 1" normalisation the
+-    # other shaped terms keep, and it is not a fifth opinion on range: it
+-    # telescopes over an episode to `progress * (start_range - end_range) /
+-    # position_scale_m`, i.e. potential-based shaping in the sense of Ng et al.
+-    # It therefore leaves the optimal policy alone and changes only how early
+-    # the credit for closing arrives -- which is the entire problem here.
++    # other shaped terms keep, and it is not a fifth opinion on range. With a
++    # constant weight it telescopes to `progress * (start_range - end_range) /
++    # position_scale_m`. If `progress_near` is set, the ramp is integrated as a
++    # distance potential, so it still telescopes and cannot reward cycling.
+     #
+     # Dunlap et al. (JAIS 20(1), 2023) shape their docking reward this way,
+     # with -0.0005 per metre against a +1 dock bonus.
+     progress: float = 0.0
++    # Optional near-range endpoints for distance-dependent velocity/progress
++    # weights. The corresponding base weights above apply far away; when these
++    # are unset, the weights remain constant.
++    velocity_near: float | None = None
++    progress_near: float | None = None
+     # Optional terminal-shaping bonuses and an effort cost, all OFF at 0.0.
+     # They exist because the four shaped penalties above go FLAT where the
+     # dock gate is decided: `position` through its pseudo-Huber is worth
+@@ -325,6 +329,15 @@ class RewardWeights(ConfigModel):
+     proximity: float = 0.0
+     alignment: float = 0.0
+     effort: float = 0.0
++    # Optional near-range endpoints for the effort weight. When configured,
++    # `effort` applies far away and this endpoint applies inside the shared
++    # distance ramp.
++    effort_near: float | None = None
++    # A one-sided penalty on speed above the braking envelope, and a
++    # near-range potential. A negative near_position weight rewards reducing
++    # distance below the configured near-range boundary.
++    speed_cap: float = 0.0
++    near_position: float = 0.0
+ 
+ 
+ class RewardShapingConfig(ConfigModel):
+@@ -349,6 +362,14 @@ class RewardShapingConfig(ConfigModel):
+     to the port. Far out, attitude and body rate barely matter -- the job is to
+     close the distance -- and by the time the chaser is at the gate they matter
+     as much as position and velocity do.
++
++    The speed-cap envelope is `min(sqrt(2 * a_b * (d + d_offset)), v_max)`,
++    where `d_offset = v_contact**2 / (2 * a_b)`. Within the configured
++    station-distance boundary, its pseudo-Huber penalty applies above that
++    envelope; outside the boundary, a higher far-field cap applies. The
++    near-position potential is zero
++    outside `near_position_range_m`, fades smoothly over its outer
++    `near_position_fade_m`, and increases monotonically toward the dock.
+     """
+ 
+     position_delta_m: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+@@ -372,6 +393,41 @@ class RewardShapingConfig(ConfigModel):
+     # ~10^-7 of it.
+     proximity_scale_m: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+     alignment_attitude_scale_rad: float = Field(default=0.1, gt=0, allow_inf_nan=False)
++    speed_cap_braking_accel_m_s2: float = Field(default=0.05, gt=0, allow_inf_nan=False)
++    speed_cap_max_m_s: float = Field(default=2.0, gt=0, allow_inf_nan=False)
++    speed_cap_far_m_s: float = Field(default=2.0, gt=0, allow_inf_nan=False)
++    speed_cap_far_distance_m: float = Field(default=180.0, gt=0, allow_inf_nan=False)
++    speed_cap_contact_m_s: float = Field(default=0.1, ge=0, allow_inf_nan=False)
++    speed_cap_delta_m_s: float = Field(default=0.05, gt=0, allow_inf_nan=False)
++    speed_cap_scale_m_s: float = Field(default=1.0, gt=0, allow_inf_nan=False)
++    near_position_delta_m: float = Field(default=0.05, gt=0, allow_inf_nan=False)
++    near_position_scale_m: float = Field(default=1.0, gt=0, allow_inf_nan=False)
++    near_position_range_m: float = Field(default=3.0, gt=0, allow_inf_nan=False)
++    near_position_fade_m: float = Field(default=1.0, gt=0, allow_inf_nan=False)
++    # Shared smoothstep ramp for the optional near-range reward weights.
++    distance_weight_ramp_far_m: float = Field(default=100.0, gt=0, allow_inf_nan=False)
++    distance_weight_ramp_near_m: float = Field(default=25.0, gt=0, allow_inf_nan=False)
++
++    @model_validator(mode="after")
++    def distance_weight_ramp_is_ordered(self) -> Self:
++        if self.distance_weight_ramp_far_m <= self.distance_weight_ramp_near_m:
++            raise ValueError(
++                "distance_weight_ramp_far_m must be greater than "
++                "distance_weight_ramp_near_m"
++            )
++        if self.near_position_fade_m >= self.near_position_range_m:
++            raise ValueError(
++                "near_position_fade_m must be less than near_position_range_m"
++            )
++        if self.speed_cap_contact_m_s > self.speed_cap_max_m_s:
++            raise ValueError(
++                "speed_cap_contact_m_s must not exceed speed_cap_max_m_s"
++            )
++        if self.speed_cap_far_m_s < self.speed_cap_max_m_s:
++            raise ValueError(
++                "speed_cap_far_m_s must be at least speed_cap_max_m_s"
++            )
++        return self
+ 
+ 
+ class ObservationConfig(ConfigModel):
+diff --git a/src/owm_envs/envs/common/reward.py b/src/owm_envs/envs/common/reward.py
+index e48a2fc..a385293 100644
+--- a/src/owm_envs/envs/common/reward.py
++++ b/src/owm_envs/envs/common/reward.py
+@@ -63,6 +63,8 @@ get `cfg.dock`.
+ 
+ from __future__ import annotations
+ 
++from typing import NamedTuple
++
+ import jax.numpy as jnp
+ 
+ from ...core.quaternion import quat_angle_between
+@@ -70,6 +72,42 @@ from .config import BaseTaskConfig
+ from .events import Events
+ 
+ 
++class DockingRewardTerms(NamedTuple):
++    """Weighted per-step reward contributions, before they are summed."""
++
++    position: jnp.ndarray
++    velocity: jnp.ndarray
++    attitude: jnp.ndarray
++    body_rate: jnp.ndarray
++    progress: jnp.ndarray
++    proximity: jnp.ndarray
++    alignment: jnp.ndarray
++    effort: jnp.ndarray
++    near_position: jnp.ndarray
++    speed_cap: jnp.ndarray
++    collision: jnp.ndarray
++    dock_success: jnp.ndarray
++    escape: jnp.ndarray
++
++    def total(self) -> jnp.ndarray:
++        """Return the scalar reward while preserving the named components."""
++        return (
++            self.position
++            + self.velocity
++            + self.attitude
++            + self.body_rate
++            + self.progress
++            + self.proximity
++            + self.alignment
++            + self.effort
++            + self.near_position
++            + self.speed_cap
++            + self.collision
++            + self.dock_success
++            + self.escape
++        ).astype(jnp.float32)
++
++
+ def _pseudo_huber(error: jnp.ndarray, delta: float, scale: float) -> jnp.ndarray:
+     """Normalised pseudo-Huber of a non-negative error. Zero at zero error.
+ 
+@@ -97,6 +135,53 @@ def _pseudo_huber(error: jnp.ndarray, delta: float, scale: float) -> jnp.ndarray
+     return (jnp.sqrt(error * error + delta * delta) - delta) / scale
+ 
+ 
++def _smoothstep(value: jnp.ndarray) -> jnp.ndarray:
++    value = jnp.clip(value, 0.0, 1.0)
++    return value * value * (3.0 - 2.0 * value)
++
++
++def _distance_ramped_weight(
++    far_weight: float,
++    near_weight: float | None,
++    distance: jnp.ndarray,
++    far_distance_m: float,
++    near_distance_m: float,
++) -> jnp.ndarray:
++    """Smoothly interpolate a reward weight from far to near range."""
++    if near_weight is None:
++        return jnp.asarray(far_weight, dtype=jnp.float32)
++
++    blend = _smoothstep(
++        (far_distance_m - distance) / (far_distance_m - near_distance_m)
++    )
++    return far_weight + (near_weight - far_weight) * blend
++
++
++def _progress_potential(
++    distance: jnp.ndarray,
++    far_weight: float,
++    near_weight: float,
++    far_distance_m: float,
++    near_distance_m: float,
++) -> jnp.ndarray:
++    """Integrate the ramped progress weight so closed loops cannot farm it."""
++    span = far_distance_m - near_distance_m
++    blend = jnp.clip((far_distance_m - distance) / span, 0.0, 1.0)
++    ramp_integral = (
++        far_weight * (distance - far_distance_m)
++        - (near_weight - far_weight)
++        * span
++        * (blend**3 - 0.5 * blend**4)
++    )
++    near_anchor = -span * (far_weight + near_weight) / 2.0
++    near_integral = near_anchor + near_weight * (distance - near_distance_m)
++    return jnp.where(
++        distance >= far_distance_m,
++        far_weight * (distance - far_distance_m),
++        jnp.where(distance <= near_distance_m, near_integral, ramp_integral),
++    )
++
++
+ def docking_reward(
+     state: jnp.ndarray,
+     action: jnp.ndarray,
+@@ -105,7 +190,7 @@ def docking_reward(
+     dock_pose: jnp.ndarray | None = None,
+     prev_state: jnp.ndarray | None = None,
+ ) -> jnp.ndarray:
+-    """Per-step reward. Returns a float32 scalar (or a batch under vmap).
++    """Per-step scalar reward (or a batch under vmap).
+ 
+     `state` is the canonical 13D world-frame relative view
+     `[pos, vel, q_bw, omega]` -- which for the iss env is the state itself,
+@@ -129,6 +214,56 @@ def docking_reward(
+     is non-zero, ignored otherwise; passing None with the weight set raises
+     rather than silently dropping a term the config asked for.
+     """
++    return docking_reward_terms(
++        state, action, events, cfg, dock_pose, prev_state
++    ).total()
++
++
++def docking_speed_cap_m_s(
++    distance_m: jnp.ndarray,
++    cfg: BaseTaskConfig,
++    speed_cap_scale: float | jnp.ndarray = 1.0,
++) -> jnp.ndarray:
++    """Return the far-field or distance- and exploration-scaled approach cap."""
++    shaping = cfg.reward_shaping
++    contact_offset_m = (
++        shaping.speed_cap_contact_m_s**2
++        / (2.0 * shaping.speed_cap_braking_accel_m_s2)
++    )
++    distance_cap_m_s = jnp.minimum(
++        jnp.sqrt(
++            2.0
++            * shaping.speed_cap_braking_accel_m_s2
++            * (distance_m + contact_offset_m)
++        ),
++        shaping.speed_cap_max_m_s,
++    )
++    scale = jnp.clip(jnp.asarray(speed_cap_scale), 0.0, 1.0)
++    approach_cap_m_s = shaping.speed_cap_contact_m_s + (
++        distance_cap_m_s - shaping.speed_cap_contact_m_s
++    ) * scale
++    return jnp.where(
++        distance_m > shaping.speed_cap_far_distance_m,
++        shaping.speed_cap_far_m_s,
++        approach_cap_m_s,
++    )
++
++
++def docking_reward_terms(
++    state: jnp.ndarray,
++    action: jnp.ndarray,
++    events: Events,
++    cfg: BaseTaskConfig,
++    dock_pose: jnp.ndarray | None = None,
++    prev_state: jnp.ndarray | None = None,
++    *,
++    speed_cap_scale: float | jnp.ndarray = 1.0,
++) -> DockingRewardTerms:
++    """Return each weighted contribution to the per-step docking reward.
++
++    ``speed_cap_scale`` scales the configured speed envelope above its contact
++    floor; its default preserves the environment's configured cap.
++    """
+     w = cfg.reward_weights
+     shaping = cfg.reward_shaping
+ 
+@@ -144,7 +279,10 @@ def docking_reward(
+     # Checked at trace time on a static Python value, so a config asking for
+     # progress shaping from a call site that cannot supply the previous state
+     # fails here rather than training against a reward missing a term.
+-    if w.progress != 0.0 and prev_state is None:
++    progress_enabled = w.progress != 0.0 or (
++        w.progress_near is not None and w.progress_near != 0.0
++    )
++    if progress_enabled and prev_state is None:
+         raise ValueError(
+             "reward_weights.progress is set but docking_reward got no "
+             "prev_state; the progress term needs the previous step's view"
+@@ -163,9 +301,30 @@ def docking_reward(
+     # weights read in the same units: closing the whole envelope is worth
+     # `progress` once, paid out over the steps that close it.
+     progress = jnp.asarray(0.0, dtype=jnp.float32)
+-    if w.progress != 0.0:
++    if progress_enabled:
+         previous = jnp.linalg.norm(jnp.asarray(prev_state)[0:3] - goal_position)
+-        progress = w.progress * (distance - previous) / shaping.position_scale_m
++        if w.progress_near is None:
++            progress = (
++                w.progress * (distance - previous) / shaping.position_scale_m
++            )
++        else:
++            current_potential = _progress_potential(
++                distance,
++                w.progress,
++                w.progress_near,
++                shaping.distance_weight_ramp_far_m,
++                shaping.distance_weight_ramp_near_m,
++            )
++            previous_potential = _progress_potential(
++                previous,
++                w.progress,
++                w.progress_near,
++                shaping.distance_weight_ramp_far_m,
++                shaping.distance_weight_ramp_near_m,
++            )
++            progress = (
++                current_potential - previous_potential
++            ) / shaping.position_scale_m
+ 
+     # Shared range factor of the two terminal bonuses: 1 at the port, e^-1 at
+     # the scale, ~0 a few scales out. Computed unconditionally -- it is two
+@@ -178,26 +337,82 @@ def docking_reward(
+     # step costs `effort` exactly, whatever the limits are configured to.
+     force = jnp.linalg.norm(action[0:3]) / cfg.control.limit_force_n
+     torque = jnp.linalg.norm(action[3:6]) / cfg.control.limit_torque_nm
++    velocity_weight = _distance_ramped_weight(
++        w.velocity,
++        w.velocity_near,
++        distance,
++        shaping.distance_weight_ramp_far_m,
++        shaping.distance_weight_ramp_near_m,
++    )
++    effort_weight = _distance_ramped_weight(
++        w.effort,
++        w.effort_near,
++        distance,
++        shaping.distance_weight_ramp_far_m,
++        shaping.distance_weight_ramp_near_m,
++    )
++    speed_cap_m_s = docking_speed_cap_m_s(distance, cfg, speed_cap_scale)
++    near_position_blend = _smoothstep(
++        (distance - (shaping.near_position_range_m - shaping.near_position_fade_m))
++        / shaping.near_position_fade_m
++    )
++    near_position_gate = 1.0 - near_position_blend
++    near_position_boundary = _pseudo_huber(
++        shaping.near_position_range_m,
++        shaping.near_position_delta_m,
++        shaping.near_position_scale_m,
++    )
+ 
+-    return (
+-        w.position
+-        * _pseudo_huber(distance, shaping.position_delta_m, shaping.position_scale_m)
+-        + w.velocity
+-        * _pseudo_huber(speed, shaping.velocity_delta_m_s, shaping.velocity_scale_m_s)
+-        + rotation_gate
+-        * (
+-            w.attitude
++    # Subtracting the boundary potential keeps this term zero outside its
++    # range; the negative configured weight then rewards closer positions.
++    return DockingRewardTerms(
++        position=(
++            w.position
++            * _pseudo_huber(
++                distance, shaping.position_delta_m, shaping.position_scale_m
++            )
++        ),
++        velocity=(
++            velocity_weight
++            * _pseudo_huber(speed, shaping.velocity_delta_m_s, shaping.velocity_scale_m_s)
++        ),
++        attitude=(
++            rotation_gate
++            * w.attitude
+             * _pseudo_huber(
+                 attitude_error, shaping.attitude_delta_rad, shaping.attitude_scale_rad
+             )
+-            + w.body_rate
++        ),
++        body_rate=(
++            rotation_gate
++            * w.body_rate
+             * _pseudo_huber(body_rate, shaping.rate_delta_rad_s, shaping.rate_scale_rad_s)
+-        )
+-        + progress
+-        + w.proximity * closeness
+-        + w.alignment * closeness * pointedness
+-        + w.effort * (force + torque)
+-        + w.collision * events.collision.astype(jnp.float32)
+-        + w.dock_success * events.docked.astype(jnp.float32)
+-        + w.escape * events.escaped.astype(jnp.float32)
+-    ).astype(jnp.float32)
++        ),
++        progress=progress,
++        proximity=w.proximity * closeness,
++        alignment=w.alignment * closeness * pointedness,
++        effort=effort_weight * (force + torque),
++        near_position=(
++            w.near_position
++            * (
++                _pseudo_huber(
++                    distance,
++                    shaping.near_position_delta_m,
++                    shaping.near_position_scale_m,
++                )
++                - near_position_boundary
++            )
++            * near_position_gate
++        ),
++        speed_cap=(
++            w.speed_cap
++            * _pseudo_huber(
++                jnp.maximum(speed - speed_cap_m_s, 0.0),
++                shaping.speed_cap_delta_m_s,
++                shaping.speed_cap_scale_m_s,
++            )
++        ),
++        collision=w.collision * events.collision.astype(jnp.float32),
++        dock_success=w.dock_success * events.docked.astype(jnp.float32),
++        escape=w.escape * events.escaped.astype(jnp.float32),
++    )
+diff --git a/src/owm_envs/envs/iss/env.py b/src/owm_envs/envs/iss/env.py
+index 3914313..bab8be4 100644
+--- a/src/owm_envs/envs/iss/env.py
++++ b/src/owm_envs/envs/iss/env.py
+@@ -20,6 +20,7 @@ from ..common.goal import GOAL_ERROR_DIM
+ from ..common.port_goals import PortGoalMixin
+ from ..common.reward import docking_reward
+ from ..common.sensing import NOISE_STREAM, apply_sensor_noise
++from ...core.quaternion import quat_from_body_z_to
+ from .config import ISSConfig
+ from .dynamics import ISSDynamics
+ from .render_adapter import make_render_adapter
+@@ -39,6 +40,57 @@ def _observation_space(cfg: ISSConfig) -> spaces.Box:
+     return spaces.Box(low=low, high=high, dtype=np.float32)
+ 
+ 
++def _override_initial_state(
++    state: jax.Array, overrides: dict[str, Any]
++) -> jax.Array:
++    if not isinstance(overrides, dict):
++        raise ValueError(
++            "initial_state must be a mapping of state component names to values"
++        )
++
++    fields = {
++        "position_m": (slice(0, 3), "world-frame position"),
++        "velocity_m_s": (slice(3, 6), "world-frame velocity"),
++        "attitude_quaternion_wxyz": (slice(6, 10), "body-to-world quaternion"),
++        "angular_velocity_rad_s": (slice(10, 13), "body-frame angular velocity"),
++    }
++    unknown = set(overrides) - fields.keys()
++    if unknown:
++        raise ValueError(
++            f"unknown initial_state field(s): {sorted(unknown, key=repr)}"
++        )
++
++    position_override = None
++    for name, value in overrides.items():
++        section, description = fields[name]
++        try:
++            component = np.asarray(value, dtype=np.float32)
++        except (TypeError, ValueError) as exc:
++            raise ValueError(f"{name} must be finite values for {description}") from exc
++        expected_shape = (section.stop - section.start,)
++        if component.shape != expected_shape:
++            raise ValueError(f"{name} must contain {expected_shape[0]} values")
++        if not np.all(np.isfinite(component)):
++            raise ValueError(f"{name} must contain only finite values")
++        if name == "attitude_quaternion_wxyz":
++            norm = np.linalg.norm(component)
++            if norm <= 1e-8:
++                raise ValueError(f"{name} must have non-zero norm")
++            component = component / norm
++        elif name == "position_m":
++            position_override = component
++        state = state.at[section].set(jnp.asarray(component))
++    if position_override is not None and "attitude_quaternion_wxyz" not in overrides:
++        distance = np.linalg.norm(position_override)
++        if distance <= 1e-8:
++            raise ValueError(
++                "position_m at the ISS origin requires an explicit attitude"
++            )
++        nose_to_iss = jnp.asarray(-position_override / distance)
++        state = state.at[6:10].set(quat_from_body_z_to(nose_to_iss))
++    return state
++
++
+ class ISSEnv(PortGoalMixin, gym.Env):
+     # render_fps is overridden per instance in __init__; the class-level value
+     # is the rate implied by ISSConfig's own default dt.
+@@ -87,7 +139,8 @@ class ISSEnv(PortGoalMixin, gym.Env):
+     ) -> tuple[np.ndarray, dict[str, Any]]:
+         """Start an episode, optionally told where to fly via `options`.
+ 
+-        `options` may carry exactly one of:
++        `options` may carry at most one goal selector (`dock_port` or
++        `dock_pose`), plus an optional `initial_state` override:
+           - "dock_port": a configured port name, or a sequence of them. One
+             name targets that port; several draw uniformly among them. Names
+             must come from this environment's own `cfg.dock.ports`.
+@@ -95,6 +148,13 @@ class ISSEnv(PortGoalMixin, gym.Env):
+             wxyz] in the world frame, taken as given -- no port table is
+             consulted. `info` then reports the pose under "goal_pose" but no
+             "dock_port": the episode was aimed at a pose, not a named port.
++          - "initial_state": a mapping that overrides any of
++            "position_m", "velocity_m_s", "attitude_quaternion_wxyz", and
++            "angular_velocity_rad_s" in the sampled initial state. Position
++            and velocity are world-frame; angular velocity is body-frame.
++            The quaternion is body-to-world in wxyz order and is normalized.
++            If position changes without an attitude override, the nose is
++            re-aimed at the ISS.
+ 
+         A naked reset keeps the existing behaviour: draw uniformly over
+         `cfg.dock.ports`, or fly to `cfg.dock`'s single pose when none are
+@@ -108,10 +168,18 @@ class ISSEnv(PortGoalMixin, gym.Env):
+         if self.cfg.sensor_noise.enabled:
+             self._noise_key = jax.random.fold_in(dynamics_key, NOISE_STREAM)
+         self._state = self._jit_reset(dynamics_key)
++        initial_state = options.get("initial_state") if options is not None else None
++        goal_options = (
++            {key: value for key, value in options.items() if key != "initial_state"}
++            if options is not None
++            else None
++        )
++        if initial_state is not None:
++            self._state = _override_initial_state(self._state, initial_state)
+         # Drawn after the dynamics seed, never before: the port is an extra
+         # draw on the end of np_random's stream, so a given seed reproduces
+         # the same initial state whether or not ports are configured.
+-        self._begin_episode_goal(options)
++        self._begin_episode_goal(goal_options)
+         self._step_index = 0
+         return self._obs(), {
+             "success": False,
+diff --git a/tests/envs/common/test_config.py b/tests/envs/common/test_config.py
+index ab81d76..88a6bc3 100644
+--- a/tests/envs/common/test_config.py
++++ b/tests/envs/common/test_config.py
+@@ -57,6 +57,28 @@ def test_reward_shaping_rejects_a_nonpositive_scale():
+         RewardShapingConfig(attitude_delta_rad=-1.0)
+ 
+ 
++def test_distance_weight_ramp_requires_far_distance_above_near_distance():
++    with pytest.raises(ValidationError):
++        RewardShapingConfig(
++            distance_weight_ramp_far_m=25.0,
++            distance_weight_ramp_near_m=25.0,
++        )
++
++
++def test_near_position_fade_must_fit_inside_its_range():
++    with pytest.raises(ValidationError):
++        RewardShapingConfig(near_position_range_m=1.0, near_position_fade_m=1.0)
++
++
++def test_speed_cap_shaping_requires_positive_braking_acceleration():
++    with pytest.raises(ValidationError):
++        RewardShapingConfig(speed_cap_braking_accel_m_s2=0.0)
++    with pytest.raises(ValidationError):
++        RewardShapingConfig(speed_cap_contact_m_s=0.2, speed_cap_max_m_s=0.1)
++    with pytest.raises(ValidationError):
++        RewardShapingConfig(speed_cap_max_m_s=1.1, speed_cap_far_m_s=1.0)
++
++
+ def test_rotation_gate_far_is_a_fraction():
+     assert RewardShapingConfig(rotation_gate_far=0.0).rotation_gate_far == 0.0
+     assert RewardShapingConfig(rotation_gate_far=1.0).rotation_gate_far == 1.0
+diff --git a/tests/envs/common/test_reward.py b/tests/envs/common/test_reward.py
+index c53d5f1..901d42e 100644
+--- a/tests/envs/common/test_reward.py
++++ b/tests/envs/common/test_reward.py
+@@ -8,7 +8,7 @@ from owm_envs.envs.common.config import (
+     RewardWeights,
+ )
+ from owm_envs.envs.common.events import Events
+-from owm_envs.envs.common.reward import docking_reward
++from owm_envs.envs.common.reward import docking_reward, docking_reward_terms
+ from owm_envs.envs.iss.config import ISSConfig
+ 
+ NO_EVENTS = Events(collision=jnp.array(False), docked=jnp.array(False), escaped=jnp.array(False))
+@@ -89,6 +89,34 @@ def test_velocity_term_penalises_speed():
+     assert float(r) == pytest.approx(-pseudo_huber(5.0, 0.1, 5.0), abs=1e-6)
+ 
+ 
++def test_velocity_weight_ramps_smoothly_with_distance():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(velocity=-0.05, velocity_near=-0.3),
++    )
++    expected_shape = pseudo_huber(1.0, 0.1, 5.0)
++    rewards = [
++        float(
++            docking_reward_terms(
++                state_at((0.0, 0.0, distance), vel=(1.0, 0.0, 0.0)),
++                ZERO_ACTION,
++                NO_EVENTS,
++                cfg,
++            ).velocity
++        )
++        for distance in (100.0, 62.5, 25.0)
++    ]
++
++    assert rewards == pytest.approx(
++        [
++            -0.05 * expected_shape,
++            -0.175 * expected_shape,
++            -0.3 * expected_shape,
++        ],
++        rel=1e-5,
++    )
++
++
+ def test_attitude_term_penalises_misalignment_against_the_dock_quaternion():
+     cfg = ISSConfig(dock=AT_ORIGIN, reward_weights=only(attitude=-1.0))
+     # 90 deg about x, at the port so the gate is fully open.
+@@ -358,6 +386,172 @@ def test_effort_scales_with_the_action_norm():
+     assert r_full < r_half < 0.0
+ 
+ 
++def test_effort_weight_ramps_to_its_near_endpoint():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(effort=-0.01, effort_near=0.0),
++        reward_shaping=RewardShapingConfig(
++            distance_weight_ramp_far_m=50.0,
++            distance_weight_ramp_near_m=10.0,
++        ),
++    )
++    full_force = jnp.asarray([cfg.control.limit_force_n, 0.0, 0.0, 0.0, 0.0, 0.0])
++
++    rewards = [
++        float(
++            docking_reward_terms(
++                state_at((distance, 0.0, 0.0)),
++                full_force,
++                NO_EVENTS,
++                cfg,
++            ).effort
++        )
++        for distance in (50.0, 30.0, 10.0)
++    ]
++
++    assert rewards == pytest.approx([-0.01, -0.005, 0.0], abs=1e-6)
++
++
++def test_speed_cap_only_penalises_speed_above_the_braking_envelope():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(speed_cap=-3.0),
++        reward_shaping=RewardShapingConfig(
++            speed_cap_braking_accel_m_s2=0.03,
++            speed_cap_max_m_s=1.0,
++            speed_cap_contact_m_s=0.1,
++        ),
++    )
++    at_contact_limit = docking_reward_terms(
++        state_at((0.0, 0.0, 0.0), vel=(0.1, 0.0, 0.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++    )
++    above_contact_limit = docking_reward_terms(
++        state_at((0.0, 0.0, 0.0), vel=(0.2, 0.0, 0.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++    )
++    above_far_limit = docking_reward_terms(
++        state_at((100.0, 0.0, 0.0), vel=(1.5, 0.0, 0.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++    )
++
++    assert float(at_contact_limit.speed_cap) == pytest.approx(0.0, abs=1e-6)
++    assert float(above_contact_limit.speed_cap) == pytest.approx(
++        -3.0 * pseudo_huber(0.1, 0.05, 1.0), rel=1e-5
++    )
++    assert float(above_far_limit.speed_cap) == pytest.approx(
++        -3.0 * pseudo_huber(0.5, 0.05, 1.0), rel=1e-5
++    )
++
++
++def test_speed_cap_scales_with_exploration_and_keeps_contact_floor():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(speed_cap=-3.0),
++        reward_shaping=RewardShapingConfig(
++            speed_cap_braking_accel_m_s2=0.03,
++            speed_cap_max_m_s=1.0,
++            speed_cap_contact_m_s=0.1,
++        ),
++    )
++    state = state_at((100.0, 0.0, 0.0), vel=(0.7, 0.0, 0.0))
++
++    unscaled = docking_reward_terms(state, ZERO_ACTION, NO_EVENTS, cfg)
++    scaled = docking_reward_terms(
++        state,
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++        speed_cap_scale=0.5,
++    )
++    contact_floor = docking_reward_terms(
++        state_at((100.0, 0.0, 0.0), vel=(0.1, 0.0, 0.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++        speed_cap_scale=0.0,
++    )
++
++    assert float(unscaled.speed_cap) == pytest.approx(0.0, abs=1e-6)
++    assert float(scaled.speed_cap) == pytest.approx(
++        -3.0 * pseudo_huber(0.15, 0.05, 1.0), rel=1e-5
++    )
++    assert float(contact_floor.speed_cap) == pytest.approx(0.0, abs=1e-6)
++
++
++def test_speed_cap_uses_high_far_field_limit_and_scaled_approach_limit():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(speed_cap=-3.0),
++        reward_shaping=RewardShapingConfig(
++            speed_cap_braking_accel_m_s2=0.03,
++            speed_cap_max_m_s=0.3,
++            speed_cap_far_m_s=1.0,
++            speed_cap_far_distance_m=10.0,
++            speed_cap_contact_m_s=0.1,
++        ),
++    )
++
++    far_field = docking_reward_terms(
++        state_at((11.0, 0.0, 0.0), vel=(0.8, 0.0, 0.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++        speed_cap_scale=0.0,
++    )
++    approach = docking_reward_terms(
++        state_at((9.0, 0.0, 0.0), vel=(0.25, 0.0, 0.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++        speed_cap_scale=0.5,
++    )
++    contact = docking_reward_terms(
++        state_at((0.0, 0.0, 0.0), vel=(0.1, 0.0, 0.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++        speed_cap_scale=0.0,
++    )
++
++    assert float(far_field.speed_cap) == pytest.approx(0.0, abs=1e-6)
++    assert float(approach.speed_cap) == pytest.approx(
++        -3.0 * pseudo_huber(0.05, 0.05, 1.0), rel=1e-5
++    )
++    assert float(contact.speed_cap) == pytest.approx(0.0, abs=1e-6)
++
++
++def test_near_position_potential_is_monotone_and_fades_at_its_range():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(near_position=-0.1),
++        reward_shaping=RewardShapingConfig(
++            near_position_range_m=3.0,
++            near_position_fade_m=1.0,
++        ),
++    )
++    near_rewards = [
++        float(
++            docking_reward_terms(
++                state_at((distance, 0.0, 0.0)),
++                ZERO_ACTION,
++                NO_EVENTS,
++                cfg,
++            ).near_position
++        )
++        for distance in (0.0, 1.0, 2.0, 3.0, 4.0)
++    ]
++
++    assert near_rewards[0] > near_rewards[1] > near_rewards[2] > 0.0
++    assert near_rewards[3:] == pytest.approx([0.0, 0.0], abs=1e-6)
++
++
+ def test_default_weights_combine_every_shaped_term():
+     # Each term test above zeroes the other weights, so nothing else exercises
+     # the real defaults with more than one term live.
+@@ -377,6 +571,46 @@ def test_default_weights_combine_every_shaped_term():
+     assert float(r) == pytest.approx(expected, rel=1e-4)
+ 
+ 
++def test_reward_terms_report_contributions_that_sum_to_scalar_reward():
++    weights = RewardWeights(
++        position=-1.0,
++        velocity=-0.2,
++        attitude=-0.3,
++        body_rate=-0.4,
++        collision=-2.0,
++        dock_success=1000.0,
++        escape=-1000.0,
++        progress=-2.0,
++        proximity=0.5,
++        alignment=0.25,
++        effort=-0.05,
++    )
++    cfg = ISSConfig(dock=AT_ORIGIN, reward_weights=weights)
++    state = state_at(
++        (2.0, 0.0, 0.0),
++        vel=(0.2, 0.0, 0.0),
++        quat=(0.7071068, 0.7071068, 0.0, 0.0),
++        omega=(0.01, 0.0, 0.0),
++    )
++    previous = state_at((3.0, 0.0, 0.0))
++    action = jnp.asarray([800.0, 0.0, 0.0, 0.0, 1000.0, 0.0])
++    events = Events(
++        collision=jnp.array(True),
++        docked=jnp.array(True),
++        escaped=jnp.array(True),
++    )
++
++    terms = docking_reward_terms(state, action, events, cfg, prev_state=previous)
++    reward = docking_reward(state, action, events, cfg, prev_state=previous)
++
++    assert float(terms.progress) == pytest.approx(2.0 / 225.0, rel=1e-5)
++    assert float(terms.effort) == pytest.approx(-0.05, rel=1e-5)
++    assert float(terms.collision) == pytest.approx(-2.0)
++    assert float(terms.dock_success) == pytest.approx(1000.0)
++    assert float(terms.escape) == pytest.approx(-1000.0)
++    assert float(terms.total()) == pytest.approx(float(reward), rel=1e-6)
++
++
+ def test_dock_pose_argument_moves_both_the_position_and_attitude_target():
+     cfg = ISSConfig(dock=AT_ORIGIN, reward_weights=only(position=-1.0, attitude=-1.0))
+     quarter = (0.7071068, 0.7071068, 0.0, 0.0)
+@@ -490,6 +724,32 @@ def test_progress_is_the_normalised_change_in_range():
+     assert float(r) == pytest.approx(-2.0 * (60.0 - 200.0) / 225.0, rel=1e-5)
+ 
+ 
++def test_distance_ramped_progress_has_far_and_near_endpoint_weights():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(progress=-40.0, progress_near=-10.0),
++    )
++    far_closing = docking_reward(
++        state_at((0.0, 0.0, 149.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++        None,
++        state_at((0.0, 0.0, 150.0)),
++    )
++    near_closing = docking_reward(
++        state_at((0.0, 0.0, 19.0)),
++        ZERO_ACTION,
++        NO_EVENTS,
++        cfg,
++        None,
++        state_at((0.0, 0.0, 20.0)),
++    )
++
++    assert float(far_closing) == pytest.approx(40.0 / 225.0, rel=1e-5)
++    assert float(near_closing) == pytest.approx(10.0 / 225.0, rel=1e-5)
++
++
+ def test_progress_telescopes_so_it_cannot_be_farmed_by_cycling():
+     # Potential-based in the sense of Ng et al.: the sum over a path depends
+     # only on its endpoints, so flying in and out repeatedly earns nothing and
+@@ -506,9 +766,34 @@ def test_progress_telescopes_so_it_cannot_be_farmed_by_cycling():
+     assert total == pytest.approx(-2.0 * (ranges[-1] - ranges[0]) / 225.0, rel=1e-5)
+ 
+ 
++def test_distance_ramped_progress_cannot_be_farmed_by_cycling():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(progress=-40.0, progress_near=-10.0),
++    )
++    ranges = [150.0, 80.0, 40.0, 130.0, 150.0]
++    views = [state_at((0.0, 0.0, distance)) for distance in ranges]
++
++    total = sum(
++        float(docking_reward(here, ZERO_ACTION, NO_EVENTS, cfg, None, previous))
++        for previous, here in zip(views, views[1:])
++    )
++
++    assert total == pytest.approx(0.0, abs=1e-6)
++
++
+ def test_a_progress_weight_with_no_prev_state_is_refused():
+     # Silently dropping the term would train against a reward the config did
+     # not ask for, and every loss curve would look perfectly healthy.
+     cfg = ISSConfig(dock=AT_ORIGIN, reward_weights=only(progress=-2.0))
+     with pytest.raises(ValueError, match="prev_state"):
+         docking_reward(state_at((0.0, 0.0, 60.0)), ZERO_ACTION, NO_EVENTS, cfg)
++
++
++def test_a_near_progress_weight_with_no_prev_state_is_refused():
++    cfg = ISSConfig(
++        dock=AT_ORIGIN,
++        reward_weights=only(progress=0.0, progress_near=-10.0),
++    )
++    with pytest.raises(ValueError, match="prev_state"):
++        docking_reward(state_at((0.0, 0.0, 60.0)), ZERO_ACTION, NO_EVENTS, cfg)
+diff --git a/tests/envs/iss/test_env_port_goals.py b/tests/envs/iss/test_env_port_goals.py
+index 7b0fe38..a1d7f35 100644
+--- a/tests/envs/iss/test_env_port_goals.py
++++ b/tests/envs/iss/test_env_port_goals.py
+@@ -21,6 +21,7 @@ import numpy as np
+ import pytest
+ from gymnasium.utils.env_checker import check_env
+ 
++from owm_envs.core.quaternion import quat_from_body_z_to
+ from owm_envs.envs.common.config import DockConfig, PhysicsConfig, dock_target
+ from owm_envs.envs.common.docking_ports import PORT_NAMES, PORTS_BY_NAME, port_pose
+ from owm_envs.envs.common.goal import dock_goal_error
+@@ -444,6 +445,45 @@ def test_reset_options_pose_governs_the_goal_error_observation():
+     )
+ 
+ 
++def test_reset_options_override_initial_state_and_goal_together():
++    env = ISSEnv()
++    initial_state = {
++        "position_m": [1.0, 2.0, 3.0],
++        "velocity_m_s": [4.0, 5.0, 6.0],
++        "attitude_quaternion_wxyz": [2.0, 0.0, 0.0, 0.0],
++        "angular_velocity_rad_s": [7.0, 8.0, 9.0],
++    }
++    pose = np.array([5.0, -10.0, 2.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
++    _, info = env.reset(
++        seed=3,
++        options={"initial_state": initial_state, "dock_pose": pose},
++    )
++
++    np.testing.assert_array_equal(
++        info["state"],
++        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, 0.0, 0.0, 0.0, 7.0, 8.0, 9.0],
++    )
++    np.testing.assert_array_equal(info["goal_pose"], pose)
++
++
++def test_reset_options_reject_malformed_initial_state_overrides():
++    env = ISSEnv()
++    with pytest.raises(ValueError, match="position_m must contain 3 values"):
++        env.reset(seed=0, options={"initial_state": {"position_m": [1.0, 2.0]}})
++    with pytest.raises(ValueError, match="unknown initial_state field"):
++        env.reset(seed=0, options={"initial_state": {"positon_m": [1.0, 2.0, 3.0]}})
++    with pytest.raises(ValueError, match="requires an explicit attitude"):
++        env.reset(seed=0, options={"initial_state": {"position_m": [0.0, 0.0, 0.0]}})
++
++
++def test_position_override_keeps_default_attitude_pointed_at_iss():
++    _, info = ISSEnv().reset(
++        seed=0, options={"initial_state": {"position_m": [0.0, 10.0, 0.0]}}
++    )
++    expected = quat_from_body_z_to(jnp.array([0.0, -1.0, 0.0]))
++    np.testing.assert_allclose(info["state"][6:10], np.asarray(expected), atol=1e-6)
++
++
+ def test_a_naked_reset_forgets_the_previous_overrides():
+     env = ISSEnv(ISSConfig(observation={"goal_error": True}))
+     pose = np.array([5.0, -10.0, 2.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+diff --git a/uv.lock b/uv.lock
+index d840865..9bc3171 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -1,16 +1,16 @@
+ version = 1
+-revision = 3
++revision = 5
+ requires-python = ">=3.11"
+ resolution-markers = [
+     "python_full_version >= '3.14' and sys_platform == 'darwin'",
+-    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+     "python_full_version >= '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and sys_platform == 'win32'",
+     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+     "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
++    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
++    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version == '3.13.*' and sys_platform == 'win32'",
+     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
+     "python_full_version == '3.13.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+@@ -620,7 +620,7 @@ name = "cuda-bindings"
+ version = "12.9.4"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "cuda-pathfinder", marker = "platform_machine != 'aarch64' and sys_platform == 'linux'" },
++    { name = "cuda-pathfinder" },
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/45/e7/b47792cc2d01c7e1d37c32402182524774dadd2d26339bd224e0e913832e/cuda_bindings-12.9.4-cp311-cp311-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c912a3d9e6b6651853eed8eed96d6800d69c08e94052c292fec3f282c5a817c9", size = 12210593, upload-time = "2025-10-21T14:51:36.574Z" },
+@@ -1205,11 +1205,11 @@ resolution-markers = [
+     "python_full_version < '3.12' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ dependencies = [
+-    { name = "jaxlib", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+-    { name = "ml-dtypes", marker = "python_full_version < '3.12'" },
+-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+-    { name = "opt-einsum", marker = "python_full_version < '3.12'" },
+-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
++    { name = "jaxlib", version = "0.10.2", source = { registry = "https://pypi.org/simple" } },
++    { name = "ml-dtypes" },
++    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" } },
++    { name = "opt-einsum" },
++    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" } },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/d2/73/eb91d98fcadfa2cbcfdd4e417ab116e47eb20882acc5ee678e47c35d6b57/jax-0.10.2.tar.gz", hash = "sha256:bf77428a8c2e6904c4f46d5ab12aa5cfc6cad2179f07f7e4c0fc75ac86ef0639", size = 2775110, upload-time = "2026-06-17T23:44:57.818Z" }
+ wheels = [
+@@ -1217,9 +1217,9 @@ wheels = [
+ ]
+ 
+ [package.optional-dependencies]
+-cuda13 = [
+-    { name = "jax-cuda13-plugin", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, extra = ["with-cuda"], marker = "python_full_version < '3.12'" },
+-    { name = "jaxlib", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
++cuda12 = [
++    { name = "jax-cuda12-plugin", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, extra = ["with-cuda"] },
++    { name = "jaxlib", version = "0.10.2", source = { registry = "https://pypi.org/simple" } },
+ ]
+ 
+ [[package]]
+@@ -1228,14 +1228,14 @@ version = "0.11.0"
+ source = { registry = "https://pypi.org/simple" }
+ resolution-markers = [
+     "python_full_version >= '3.14' and sys_platform == 'darwin'",
+-    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+     "python_full_version >= '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and sys_platform == 'win32'",
+     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+     "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
++    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
++    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version == '3.13.*' and sys_platform == 'win32'",
+     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
+     "python_full_version == '3.13.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+@@ -1247,11 +1247,11 @@ resolution-markers = [
+     "python_full_version == '3.12.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ dependencies = [
+-    { name = "jaxlib", version = "0.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+-    { name = "ml-dtypes", marker = "python_full_version >= '3.12'" },
+-    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+-    { name = "opt-einsum", marker = "python_full_version >= '3.12'" },
+-    { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
++    { name = "jaxlib", version = "0.11.0", source = { registry = "https://pypi.org/simple" } },
++    { name = "ml-dtypes" },
++    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" } },
++    { name = "opt-einsum" },
++    { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" } },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/81/20/90a137c178de8f2b9170bd4dfb934e261213fdaac67e5c5183b132be85e7/jax-0.11.0.tar.gz", hash = "sha256:a2feb7cfa48bb35d36b8ecec16a4ec24044dec01935f779b28b017213697b195", size = 2813185, upload-time = "2026-07-16T19:00:14.519Z" }
+ wheels = [
+@@ -1259,13 +1259,13 @@ wheels = [
+ ]
+ 
+ [package.optional-dependencies]
+-cuda13 = [
+-    { name = "jax-cuda13-plugin", version = "0.11.0", source = { registry = "https://pypi.org/simple" }, extra = ["with-cuda"], marker = "python_full_version >= '3.12'" },
+-    { name = "jaxlib", version = "0.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
++cuda12 = [
++    { name = "jax-cuda12-plugin", version = "0.11.0", source = { registry = "https://pypi.org/simple" }, extra = ["with-cuda"] },
++    { name = "jaxlib", version = "0.11.0", source = { registry = "https://pypi.org/simple" } },
+ ]
+ 
+ [[package]]
+-name = "jax-cuda13-pjrt"
++name = "jax-cuda12-pjrt"
+ version = "0.10.2"
+ source = { registry = "https://pypi.org/simple" }
+ resolution-markers = [
+@@ -1277,24 +1277,24 @@ resolution-markers = [
+     "python_full_version < '3.12' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ wheels = [
+-    { url = "https://files.pythonhosted.org/packages/3f/2a/756474bf57cf8cdf200f4120813d0c8db7463c7301d6f394c4ede4737b1f/jax_cuda13_pjrt-0.10.2-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:b28f4940d09405ece084e50c91634f4bb1d43a8497b9d734f40007ee07281aec", size = 119860632, upload-time = "2026-06-17T23:43:13.768Z" },
+-    { url = "https://files.pythonhosted.org/packages/55/09/17733fa3ef4f183b70d5e55f7fe7c712017fac7ec7a22e39dab1539acdb8/jax_cuda13_pjrt-0.10.2-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:a97e9cabe0e21d8dbcc70bd909ca1c34cd546d3ce2d94b4cd907a8d4f6179f6a", size = 124395292, upload-time = "2026-06-17T23:43:21.424Z" },
++    { url = "https://files.pythonhosted.org/packages/bf/b0/e1d392ee24ecd53caa202194746cb12058befde5882d1f3307922829783f/jax_cuda12_pjrt-0.10.2-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:b6f2d66548ee1ee910a836b5fe3d0ebbe1da04a62d0f468ba4822189036a32b3", size = 169847949, upload-time = "2026-06-17T23:42:44.729Z" },
++    { url = "https://files.pythonhosted.org/packages/77/00/326facd192b7dc0731e43b30f5ada5ef235e2a3325a151d94ed3db041536/jax_cuda12_pjrt-0.10.2-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:806d1fd29038b6acf5a2b289dd62192abea977ee26aef60ea295b1d28a23acf8", size = 174364763, upload-time = "2026-06-17T23:42:49.931Z" },
+ ]
+ 
+ [[package]]
+-name = "jax-cuda13-pjrt"
++name = "jax-cuda12-pjrt"
+ version = "0.11.0"
+ source = { registry = "https://pypi.org/simple" }
+ resolution-markers = [
+     "python_full_version >= '3.14' and sys_platform == 'darwin'",
+-    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+     "python_full_version >= '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and sys_platform == 'win32'",
+     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+     "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
++    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
++    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version == '3.13.*' and sys_platform == 'win32'",
+     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
+     "python_full_version == '3.13.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+@@ -1306,12 +1306,12 @@ resolution-markers = [
+     "python_full_version == '3.12.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ wheels = [
+-    { url = "https://files.pythonhosted.org/packages/dd/cd/8fa8034e2f7bc50a78c2319f576aedf06c633b94b3e5d187fb9becfc1379/jax_cuda13_pjrt-0.11.0-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:e72c7b6b266b3fbe85792b2b4569b6c87447e77c454770d5afcc081a0b87d140", size = 120632519, upload-time = "2026-07-16T18:58:54.921Z" },
+-    { url = "https://files.pythonhosted.org/packages/6e/0e/140944fc5cc1e0d5891b78209fb70a2f1ce951a656292f598904ac7efe5d/jax_cuda13_pjrt-0.11.0-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:814092a06a4da93a0b01df9bcdf5f8e0900d6c0a4c3ca7e7ec4ec967de7e96d9", size = 125815692, upload-time = "2026-07-16T18:58:59.251Z" },
++    { url = "https://files.pythonhosted.org/packages/9f/f5/d3c0db11be08d5180d4634327e996597ef7847fcfa0c5e53282dd9256485/jax_cuda12_pjrt-0.11.0-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:67ec5915e7e494775d5dc0d73d1e33cb74a47b6a6bb1089eef7b517e4e873e33", size = 170618370, upload-time = "2026-07-16T18:58:28.763Z" },
++    { url = "https://files.pythonhosted.org/packages/fe/73/dfe1781a2f752dbb25bd7abcc0f5a7ed74f7df3c78c4d53db32a591b01cd/jax_cuda12_pjrt-0.11.0-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:242df99c90827a2937df1c444983d4076173f9836dc0bc1d20df86960144f35a", size = 175803444, upload-time = "2026-07-16T18:58:35.744Z" },
+ ]
+ 
+ [[package]]
+-name = "jax-cuda13-plugin"
++name = "jax-cuda12-plugin"
+ version = "0.10.2"
+ source = { registry = "https://pypi.org/simple" }
+ resolution-markers = [
+@@ -1323,54 +1323,53 @@ resolution-markers = [
+     "python_full_version < '3.12' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ dependencies = [
+-    { name = "jax-cuda13-pjrt", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
++    { name = "jax-cuda12-pjrt", version = "0.10.2", source = { registry = "https://pypi.org/simple" } },
+ ]
+ wheels = [
+-    { url = "https://files.pythonhosted.org/packages/ea/21/187a90838c12eff0f96bcc4f673cf5efb9ea52fdcd6b86328ba73857da1a/jax_cuda13_plugin-0.10.2-cp311-cp311-manylinux_2_27_aarch64.whl", hash = "sha256:9452844e878fd36c414c4ce0e124ad3d89d2844862561a06bcef68bb83679739", size = 7434705, upload-time = "2026-06-17T23:43:24.165Z" },
+-    { url = "https://files.pythonhosted.org/packages/bc/24/c5157ec907633759b7935eda5622720bf27d753ce0e6552e4e2acaa53552/jax_cuda13_plugin-0.10.2-cp311-cp311-manylinux_2_27_x86_64.whl", hash = "sha256:4dfbac70e6258c66e9f2c17df170e05cc86580d8fa25ed78d670491084581382", size = 7484417, upload-time = "2026-06-17T23:43:25.768Z" },
+-    { url = "https://files.pythonhosted.org/packages/32/93/26900739da476f65e9ce0ae5d23ef236ca9508d64862ef2e39abe95ed45a/jax_cuda13_plugin-0.10.2-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:5cbcf4f9835c1026d93e6eb8aef33a0f91cfd96004cc2d3c423a6c86bc728434", size = 7429850, upload-time = "2026-06-17T23:43:27.068Z" },
+-    { url = "https://files.pythonhosted.org/packages/2a/77/2cdc37266b423927128d6810374a2650572b65c9a0292a5d57ce5cfea752/jax_cuda13_plugin-0.10.2-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:f7df0de38e460befe3d6216bd12bcd9759289759110c5e620baa05d977ae4ccf", size = 7481940, upload-time = "2026-06-17T23:43:30.947Z" },
+-    { url = "https://files.pythonhosted.org/packages/3e/f1/623532c25a59b7a7ae56b8f758502ec8a6f03684ff9bfde457072412e589/jax_cuda13_plugin-0.10.2-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:c8dd182b36f5c5d23285e0878becc6d9961ce1f555d1767ee6f0f8f373765f48", size = 7429777, upload-time = "2026-06-17T23:43:32.305Z" },
+-    { url = "https://files.pythonhosted.org/packages/11/92/7e3b6ed7f830deea2069be2497c123839114dab565bf2f160924e90a9235/jax_cuda13_plugin-0.10.2-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:f70672c3961bf55a18badceb793c78d6d7fc782c53e297fdd2e1e8517994f656", size = 7481386, upload-time = "2026-06-17T23:43:33.755Z" },
+-    { url = "https://files.pythonhosted.org/packages/1e/53/adb7d565968b655bc352adac2b68e19b6b93b1792e591076ac6bbfa9c0e5/jax_cuda13_plugin-0.10.2-cp313-cp313t-manylinux_2_27_aarch64.whl", hash = "sha256:63d85fc5705e46b4fd192e102df405f54071fd5f3dde1d88b36036f1fd8d2cc7", size = 7444506, upload-time = "2026-06-17T23:43:35.024Z" },
+-    { url = "https://files.pythonhosted.org/packages/8d/4f/451386895bf26645b8e0660419fb6495f18bf9d01a4147583f0b4123668c/jax_cuda13_plugin-0.10.2-cp313-cp313t-manylinux_2_27_x86_64.whl", hash = "sha256:37d6f049533004f7a59218cd480c4d31af0e04f6ad13431380c64e4d48eac4f6", size = 7491712, upload-time = "2026-06-17T23:43:36.587Z" },
+-    { url = "https://files.pythonhosted.org/packages/68/97/7e917e638ae286ad314be7c8f55170153b0566c65f1de998fcb8fb4786b4/jax_cuda13_plugin-0.10.2-cp314-cp314-manylinux_2_27_aarch64.whl", hash = "sha256:dbc795a2021e07d299cd5d305554c3d5f48c5951fb467e05cb47e1dba02b2167", size = 7430444, upload-time = "2026-06-17T23:43:38.138Z" },
+-    { url = "https://files.pythonhosted.org/packages/6c/97/3b1a80c97d1a1aad8133ce601a6cf4f238f41e11c2bd4860a69543a5d365/jax_cuda13_plugin-0.10.2-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:661d3dd23b9aa8fa86647472e7b1303460f4643ee516fe707912e5ab90dfd3ff", size = 7482446, upload-time = "2026-06-17T23:43:39.53Z" },
+-    { url = "https://files.pythonhosted.org/packages/82/de/031ea70db49182330a61753ae421c204459785e700f7439b450dd7ebadce/jax_cuda13_plugin-0.10.2-cp314-cp314t-manylinux_2_27_aarch64.whl", hash = "sha256:0325f77b0cdd9ad083bb0451cf29d4ac6c684b8d1ec2f01d1bebe825bc430c1c", size = 7444795, upload-time = "2026-06-17T23:43:41.27Z" },
+-    { url = "https://files.pythonhosted.org/packages/a7/91/585e7f54155cc79375efa679b80465872d57f3aa161730a607ff85fb10b8/jax_cuda13_plugin-0.10.2-cp314-cp314t-manylinux_2_27_x86_64.whl", hash = "sha256:3a14fa5531b1ec3689726714df450d32d09e930a9fe8a6c10bdb095b88ebd9e8", size = 7491871, upload-time = "2026-06-17T23:43:42.797Z" },
++    { url = "https://files.pythonhosted.org/packages/9d/25/ac0e8a02fd46e34d4d0e67214fc022688701d3c26ea93de15d1b2c74b0d6/jax_cuda12_plugin-0.10.2-cp311-cp311-manylinux_2_27_aarch64.whl", hash = "sha256:9cd0937070bbd28e44b91435b52c7225c8ed6cb37ddb6a90e9c246873a03f9cd", size = 8098522, upload-time = "2026-06-17T23:42:53.439Z" },
++    { url = "https://files.pythonhosted.org/packages/fa/55/627b9ed487e82047c6f7d1dc8174a31df7c350093292a3c664183908faf1/jax_cuda12_plugin-0.10.2-cp311-cp311-manylinux_2_27_x86_64.whl", hash = "sha256:76bbfece2f6effb4e8908eb8a5fbf1abbc1125de667683ec2ffba51c63dc57af", size = 8144162, upload-time = "2026-06-17T23:42:55.513Z" },
++    { url = "https://files.pythonhosted.org/packages/94/4a/382ec14e57d774148b079c3d251fc9b9e1ed7f92dd2327823f35e0a968a7/jax_cuda12_plugin-0.10.2-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:767a1482dbf652688403c4e22ff01470e1add13c48f9d817169fd8f7440afce5", size = 8093630, upload-time = "2026-06-17T23:42:57.019Z" },
++    { url = "https://files.pythonhosted.org/packages/ca/25/19ee8936b00ca74a12bfaebd4703695cee2407f954a6e4e67cdd7f82b7bf/jax_cuda12_plugin-0.10.2-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:4eb6e8e0992fd9897db2468da33f276ae414ec84dc436804124404430502eeac", size = 8141521, upload-time = "2026-06-17T23:42:58.483Z" },
++    { url = "https://files.pythonhosted.org/packages/94/33/a9c4ea148d31843764383b26fd66b38cfedad9a6dbf08db634a23d9312c3/jax_cuda12_plugin-0.10.2-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:69776ac849112f4fc2d6fa616f8772106daff38fcdb825c4e39f47e878f27610", size = 8093605, upload-time = "2026-06-17T23:43:00.071Z" },
++    { url = "https://files.pythonhosted.org/packages/92/07/3098ae537e68d76bbc98ed61d53e9856f63f4f1bd64f8aeb4d432dad1290/jax_cuda12_plugin-0.10.2-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:948a988927cb10843b501a215181ccb1daed3fa70531b2f1ae0842fe1c08b05e", size = 8141236, upload-time = "2026-06-17T23:43:01.55Z" },
++    { url = "https://files.pythonhosted.org/packages/72/0c/ff1e1975ef108cb2e45deacf5dea812822efaf3210af075f464abd40399c/jax_cuda12_plugin-0.10.2-cp313-cp313t-manylinux_2_27_aarch64.whl", hash = "sha256:febd9d3f488d182090758936042ad647a60470923715b48a385bc312cb943c63", size = 8108408, upload-time = "2026-06-17T23:43:03.398Z" },
++    { url = "https://files.pythonhosted.org/packages/09/c2/04c70eb73beb4df23f49b72d159ca74ee31cccb1be95cdab7491a5ebd259/jax_cuda12_plugin-0.10.2-cp313-cp313t-manylinux_2_27_x86_64.whl", hash = "sha256:1f1e20fba0aaa3f28ab0a3273754c8c098fa40b74bf4dac5b76c9f2a70425487", size = 8151184, upload-time = "2026-06-17T23:43:05.106Z" },
++    { url = "https://files.pythonhosted.org/packages/95/34/5d5b2993f6b7bbfe781920671de61036faffa5a8bf3740b4ca23d790b6f9/jax_cuda12_plugin-0.10.2-cp314-cp314-manylinux_2_27_aarch64.whl", hash = "sha256:4946ec57ddb795e2da8288ceb1ceddd58c2a204a0f7765af89eae486a1d3ace7", size = 8094107, upload-time = "2026-06-17T23:43:06.546Z" },
++    { url = "https://files.pythonhosted.org/packages/02/ac/85bc07d7a0766c7999f9bdfcf7f7cb2487fd0eb5d6bbe2bd41a3a54cd379/jax_cuda12_plugin-0.10.2-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:0c7a0204155585cc1c4fcb30c66b7f881b38e57e1f0d8e97d48e1654bf0d27f8", size = 8141889, upload-time = "2026-06-17T23:43:08.018Z" },
++    { url = "https://files.pythonhosted.org/packages/f3/7d/9fa25e24b96ab06217e1e3dd311a80f3534076bb1b19d46cbc8cf9aa55b9/jax_cuda12_plugin-0.10.2-cp314-cp314t-manylinux_2_27_aarch64.whl", hash = "sha256:c26a7dd5e71c9edf203b95480f02ec4ad60c9c7e11e38b7310b1fd1dd03ba116", size = 8108639, upload-time = "2026-06-17T23:43:09.651Z" },
++    { url = "https://files.pythonhosted.org/packages/20/c2/98fa02ba204f5dc88680128129fbc7cd833d5b5ddae2734af93ef85db853/jax_cuda12_plugin-0.10.2-cp314-cp314t-manylinux_2_27_x86_64.whl", hash = "sha256:c539b052056e8181082fa2635f17e098b3f625d87da53ba35470a2c13480801d", size = 8151505, upload-time = "2026-06-17T23:43:11.023Z" },
+ ]
+ 
+ [package.optional-dependencies]
+ with-cuda = [
+-    { name = "nvidia-cublas", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-cupti", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-nvcc", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-nvrtc", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-runtime", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cudnn-cu13", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cufft", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cusolver", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cusparse", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-nccl-cu13", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-nvjitlink", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-nvshmem-cu13", marker = "python_full_version < '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-nvvm", marker = "python_full_version < '3.12'" },
+-]
+-
+-[[package]]
+-name = "jax-cuda13-plugin"
++    { name = "nvidia-cublas-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cuda-cupti-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cuda-nvcc-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cuda-nvrtc-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cuda-runtime-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cudnn-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cufft-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cusolver-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cusparse-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-nccl-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-nvjitlink-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-nvshmem-cu12", marker = "sys_platform == 'linux'" },
++]
++
++[[package]]
++name = "jax-cuda12-plugin"
+ version = "0.11.0"
+ source = { registry = "https://pypi.org/simple" }
+ resolution-markers = [
+     "python_full_version >= '3.14' and sys_platform == 'darwin'",
+-    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+     "python_full_version >= '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and sys_platform == 'win32'",
+     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+     "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
++    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
++    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version == '3.13.*' and sys_platform == 'win32'",
+     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
+     "python_full_version == '3.13.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+@@ -1382,34 +1381,33 @@ resolution-markers = [
+     "python_full_version == '3.12.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ dependencies = [
+-    { name = "jax-cuda13-pjrt", version = "0.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
++    { name = "jax-cuda12-pjrt", version = "0.11.0", source = { registry = "https://pypi.org/simple" } },
+ ]
+ wheels = [
+-    { url = "https://files.pythonhosted.org/packages/b3/89/cbc101ba3b6f56f054ff9f905c809e36bb27402c7d1039b775cfa95ca7a1/jax_cuda13_plugin-0.11.0-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:3a3c66ffefd95281227c73b210b2ea25bdeaf3fb6f77c4f40d16582f6ed68411", size = 7547523, upload-time = "2026-07-16T18:59:02.629Z" },
+-    { url = "https://files.pythonhosted.org/packages/48/74/c2a0bde01f09402e6ea2e476cf43816f0c58983afb2451077c49d2006cb3/jax_cuda13_plugin-0.11.0-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:e87d2f7e17b29218dc2d095364a21f02f94e845650bf811769c38b4730681593", size = 7570766, upload-time = "2026-07-16T18:59:04.27Z" },
+-    { url = "https://files.pythonhosted.org/packages/19/59/e744e3362e8139e497b1a0c1bb27666ff7b1a4a4e20007b5105afc27deaf/jax_cuda13_plugin-0.11.0-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:7d11c242dc94cd24c44ce0b67f49d5771040a5e83b594b31b9ad42e88fb8821b", size = 7547142, upload-time = "2026-07-16T18:59:06.604Z" },
+-    { url = "https://files.pythonhosted.org/packages/05/c2/f5eaf303b8497d3c1b8445935a8e11181591ce4a99054699d57e2cfe8f42/jax_cuda13_plugin-0.11.0-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:5fda3b7b12e50b53a0d8f9cd8c6b6efe160de9b1054dd3c9652f1504d34fc9d8", size = 7571108, upload-time = "2026-07-16T18:59:08.06Z" },
+-    { url = "https://files.pythonhosted.org/packages/06/14/74da5a18490a7d24bdc21dedf90b20eab4e4658879f333bea9772f36291b/jax_cuda13_plugin-0.11.0-cp314-cp314-manylinux_2_27_aarch64.whl", hash = "sha256:d9147b3db90f140bd94afb29589a7eaeb7fea1b11159420394c60d466ea9a7c1", size = 7547841, upload-time = "2026-07-16T18:59:10.03Z" },
+-    { url = "https://files.pythonhosted.org/packages/42/35/9131f3182b4ef67dce4845c697c8cab79bc0df8ffb15e7806bd099cae4e3/jax_cuda13_plugin-0.11.0-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:09be21c598788f0b714f27cc94e3ff8a169b7854b6db883287d6cbc6d4d8d911", size = 7571369, upload-time = "2026-07-16T18:59:11.811Z" },
+-    { url = "https://files.pythonhosted.org/packages/29/67/7f057e2533f14fcdfa236deb2272e202549fd0a1b461c65d8f9c93fc2c6c/jax_cuda13_plugin-0.11.0-cp314-cp314t-manylinux_2_27_aarch64.whl", hash = "sha256:87d847502f03e7ce37e6ef570245fca1323af9a7c0b86ffb615f794e24525d70", size = 7561528, upload-time = "2026-07-16T18:59:13.288Z" },
+-    { url = "https://files.pythonhosted.org/packages/3f/27/1ada0a898c34d009478814fb5a1c2c73cb59036d68563992a1ee0dfcadde/jax_cuda13_plugin-0.11.0-cp314-cp314t-manylinux_2_27_x86_64.whl", hash = "sha256:8f9e14c1b7ef52cccf62594fecd0cde2bb150a0f933e831b0b66b2cb27d91000", size = 7580472, upload-time = "2026-07-16T18:59:14.734Z" },
++    { url = "https://files.pythonhosted.org/packages/20/12/5d35d4e3ac48e3976a07616dcb82403ec05d91fb764da4306c83cd980169/jax_cuda12_plugin-0.11.0-cp312-cp312-manylinux_2_27_aarch64.whl", hash = "sha256:3e95cb9deac2988e15226c6d8927e72bffc841505d236231e4843a8b16679f25", size = 8209123, upload-time = "2026-07-16T18:58:39.248Z" },
++    { url = "https://files.pythonhosted.org/packages/b9/ba/c6a2168852154cb32aa7021074f8b849407a99bb5b7f88fe35d34cfa43c8/jax_cuda12_plugin-0.11.0-cp312-cp312-manylinux_2_27_x86_64.whl", hash = "sha256:31ffe245d0e2fd1cf4ee57254ffc4c88505bb8e7f5eb7f6b3a37d691d736650a", size = 8229603, upload-time = "2026-07-16T18:58:41.37Z" },
++    { url = "https://files.pythonhosted.org/packages/f6/0e/fff3d0eaf710b8dd3b76b3f177b0d26ff8cfed493b4d3bedd9ccdb8b687b/jax_cuda12_plugin-0.11.0-cp313-cp313-manylinux_2_27_aarch64.whl", hash = "sha256:ef103b35364795708c4a4380376d8d73fc3d487356a7037fcf20cab735fb59a6", size = 8208891, upload-time = "2026-07-16T18:58:42.877Z" },
++    { url = "https://files.pythonhosted.org/packages/8a/36/fb9714a8c71cf33c114ab7ca22426c615516cf1532744b7224019e4a45d3/jax_cuda12_plugin-0.11.0-cp313-cp313-manylinux_2_27_x86_64.whl", hash = "sha256:b6f706d6c10fe9bfafe0334c5d52e40e6e99f343c24d8e74f045ac67b7f7ace2", size = 8230117, upload-time = "2026-07-16T18:58:44.61Z" },
++    { url = "https://files.pythonhosted.org/packages/38/bf/935faeaa1834a31ef4324a55288bc3cf547dc90c4f24e578361e269950f5/jax_cuda12_plugin-0.11.0-cp314-cp314-manylinux_2_27_aarch64.whl", hash = "sha256:2f8dcc6ff34833158251b52b711a3b5c73785ec364771294bc3827aaaea75450", size = 8209555, upload-time = "2026-07-16T18:58:46.313Z" },
++    { url = "https://files.pythonhosted.org/packages/c6/2a/af0001e6b8e59792ace3f0c1d11e1fb81a278f57cf2d0aeb4b2e8c7a15ca/jax_cuda12_plugin-0.11.0-cp314-cp314-manylinux_2_27_x86_64.whl", hash = "sha256:4b6b060fe73ffde206e62c2637079618c34c2b4b74be5cb0371b22a43a907c4a", size = 8230380, upload-time = "2026-07-16T18:58:48.081Z" },
++    { url = "https://files.pythonhosted.org/packages/fa/46/e21fc196562672d45f0d0166d8d34f73001badd48a29c9a2be883270739d/jax_cuda12_plugin-0.11.0-cp314-cp314t-manylinux_2_27_aarch64.whl", hash = "sha256:1dd78abc57481d542876ff7d1a2c460bee7d8b191059617a0cb2c5fb4b191630", size = 8223073, upload-time = "2026-07-16T18:58:49.605Z" },
++    { url = "https://files.pythonhosted.org/packages/2f/90/bade91ca305f3bc7b9e2cc67715978cc3a8a4d428d170fc1656815575c53/jax_cuda12_plugin-0.11.0-cp314-cp314t-manylinux_2_27_x86_64.whl", hash = "sha256:fbd22d6bbfa636f22bf27e4a3d6ca3e9424b7fcb7f5ccae698634a3ea5b6a242", size = 8239448, upload-time = "2026-07-16T18:58:51.71Z" },
+ ]
+ 
+ [package.optional-dependencies]
+ with-cuda = [
+-    { name = "nvidia-cublas", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-cupti", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-nvcc", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-nvrtc", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-runtime", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cudnn-cu13", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cufft", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cusolver", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-cusparse", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-nccl-cu13", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-nvjitlink", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-nvshmem-cu13", marker = "python_full_version >= '3.12' and sys_platform == 'linux'" },
+-    { name = "nvidia-nvvm", marker = "python_full_version >= '3.12'" },
++    { name = "nvidia-cublas-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cuda-cupti-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cuda-nvcc-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cuda-nvrtc-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cuda-runtime-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cudnn-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cufft-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cusolver-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-cusparse-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-nccl-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-nvjitlink-cu12", marker = "sys_platform == 'linux'" },
++    { name = "nvidia-nvshmem-cu12", marker = "sys_platform == 'linux'" },
+ ]
+ 
+ [[package]]
+@@ -1425,9 +1423,9 @@ resolution-markers = [
+     "python_full_version < '3.12' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ dependencies = [
+-    { name = "ml-dtypes", marker = "python_full_version < '3.12'" },
+-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
++    { name = "ml-dtypes" },
++    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" } },
++    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" } },
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/b2/2c/7038fc73154307389631b5b2dbe5ac529e1918eecc19a27e6644ad114bbf/jaxlib-0.10.2-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:5a98873fc867623b81f2bee15d554b8edd6588a183d01fa50d21b1e3db96ff2b", size = 61429039, upload-time = "2026-06-17T23:43:44.858Z" },
+@@ -1460,14 +1458,14 @@ version = "0.11.0"
+ source = { registry = "https://pypi.org/simple" }
+ resolution-markers = [
+     "python_full_version >= '3.14' and sys_platform == 'darwin'",
+-    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+     "python_full_version >= '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and sys_platform == 'win32'",
+     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+     "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
++    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
++    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version == '3.13.*' and sys_platform == 'win32'",
+     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
+     "python_full_version == '3.13.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+@@ -1479,9 +1477,9 @@ resolution-markers = [
+     "python_full_version == '3.12.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ dependencies = [
+-    { name = "ml-dtypes", marker = "python_full_version >= '3.12'" },
+-    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+-    { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
++    { name = "ml-dtypes" },
++    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" } },
++    { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" } },
+ ]
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/04/13/629fd9f50e15424358b7c53b6ec729e2d7163d64942817bee9adeee04ed1/jaxlib-0.11.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:f5bf0b3bfc2ef4778580047389dacb51ae000e50c6b3b6f98d10788927066c97", size = 62546563, upload-time = "2026-07-16T18:59:16.788Z" },
+@@ -2142,14 +2140,14 @@ version = "2.5.1"
+ source = { registry = "https://pypi.org/simple" }
+ resolution-markers = [
+     "python_full_version >= '3.14' and sys_platform == 'darwin'",
+-    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+     "python_full_version >= '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and sys_platform == 'win32'",
+     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+     "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
++    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
++    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version == '3.13.*' and sys_platform == 'win32'",
+     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
+     "python_full_version == '3.13.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+@@ -2207,82 +2205,31 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/a1/5a/4d2b1601df3602dba7a14f3348ba9bfe94a18adb428e693df6154c293831/numpy-2.5.1-cp314-cp314t-win_arm64.whl", hash = "sha256:5a6db61f9aaa57e369905c67d852045d3c4f7126405b29d09b19dec118e9c9cb", size = 10697674, upload-time = "2026-07-04T17:07:58.506Z" },
+ ]
+ 
+-[[package]]
+-name = "nvidia-cublas"
+-version = "13.6.1.10"
+-source = { registry = "https://pypi.org/simple" }
+-dependencies = [
+-    { name = "nvidia-cuda-nvrtc", marker = "sys_platform == 'linux'" },
+-]
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/42/51/a174a0e79793e528ef4645a9d554e3aa48fd8da3f9c9cf523c0176bb121b/nvidia_cublas-13.6.1.10-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:e05a431062a17cb9b02e2f37e67817b637051ce8fad57b388482c594396ddbb4", size = 518610411, upload-time = "2026-07-30T18:18:32.969Z" },
+-    { url = "https://files.pythonhosted.org/packages/dd/e9/288a93d8234b8f8ea0ccac7b8cc5d7aa4c663d9676c64f4a2eb3a1f9ffc4/nvidia_cublas-13.6.1.10-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:feb2ed8a1e211bc5774413efc0f1a08c4d5269b56f68b4ac6fe5408e57f7dc1c", size = 410475904, upload-time = "2026-07-30T18:19:26.388Z" },
+-]
+-
+ [[package]]
+ name = "nvidia-cublas-cu12"
+ version = "12.8.4.1"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/29/99/db44d685f0e257ff0e213ade1964fc459b4a690a73293220e98feb3307cf/nvidia_cublas_cu12-12.8.4.1-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:b86f6dd8935884615a0683b663891d43781b819ac4f2ba2b0c9604676af346d0", size = 590537124, upload-time = "2025-03-07T01:43:53.556Z" },
+     { url = "https://files.pythonhosted.org/packages/dc/61/e24b560ab2e2eaeb3c839129175fb330dfcfc29e5203196e5541a4c44682/nvidia_cublas_cu12-12.8.4.1-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:8ac4e771d5a348c551b2a426eda6193c19aa630236b418086020df5ba9667142", size = 594346921, upload-time = "2025-03-07T01:44:31.254Z" },
+ ]
+ 
+-[[package]]
+-name = "nvidia-cuda-cccl"
+-version = "13.3.3.4.1"
+-source = { registry = "https://pypi.org/simple" }
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/96/bd/572971ffc14bd36676c821fc15d991b08fe6179cb09368250147475f954d/nvidia_cuda_cccl-13.3.3.4.1-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:067d19b4b3c9d0f2ebec9f29a311b2863db96bf98e058bbc331597d51ce818cf", size = 3454030, upload-time = "2026-06-29T16:41:49.092Z" },
+-    { url = "https://files.pythonhosted.org/packages/f8/ab/049726d90147865a3ea53bae6cb7c35b98bf1fdf96cdb967101329625f83/nvidia_cuda_cccl-13.3.3.4.1-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:cc0adc188d570b09f4d606c7dc05a42aa3d8aa082e0d60f7bbfc5b6435f627c6", size = 3454034, upload-time = "2026-06-29T16:42:07.435Z" },
+-]
+-
+-[[package]]
+-name = "nvidia-cuda-crt"
+-version = "13.3.73"
+-source = { registry = "https://pypi.org/simple" }
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/fa/41/2089e411507d66458d67208bdd1bc562d492bb6458c3d2aea4603072a219/nvidia_cuda_crt-13.3.73-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:60aacc0b5e1e8b40c62abe4d1ab16440add91b99bd2f17f62dd091586b73d166", size = 157353, upload-time = "2026-06-29T16:42:38.163Z" },
+-    { url = "https://files.pythonhosted.org/packages/7e/ce/16d76f4b5b3f7460f5ebd17516685495c149c66651ffdd381f90e4d4e65c/nvidia_cuda_crt-13.3.73-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:df14a17ae1c5c3171265411212246654d780f89344ea85344466c6b955247543", size = 157352, upload-time = "2026-06-29T16:43:09.209Z" },
+-]
+-
+-[[package]]
+-name = "nvidia-cuda-cupti"
+-version = "13.3.75"
+-source = { registry = "https://pypi.org/simple" }
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/d1/7b/d332e362c2c48929f913a5930a596c707c30632ae3248dd16be35f18fc11/nvidia_cuda_cupti-13.3.75-py3-none-manylinux_2_25_aarch64.whl", hash = "sha256:79f5a8c55378a998427d6974b1d85ec91ef684035d016b3fb3b85006914f94f0", size = 11824795, upload-time = "2026-06-29T16:46:00.894Z" },
+-    { url = "https://files.pythonhosted.org/packages/d1/68/ee003f64d79bd3cb95e243cfdc906bb0f1ae73b1aa2857baf1d7834dd1ee/nvidia_cuda_cupti-13.3.75-py3-none-manylinux_2_25_x86_64.whl", hash = "sha256:a969cc446c44db612e417bd0af722cfad9009c027dabd4ed255262c0e9a9a3d2", size = 12044533, upload-time = "2026-06-29T16:46:20.662Z" },
+-]
+-
+ [[package]]
+ name = "nvidia-cuda-cupti-cu12"
+ version = "12.8.90"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/d5/1f/b3bd73445e5cb342727fd24fe1f7b748f690b460acadc27ea22f904502c8/nvidia_cuda_cupti_cu12-12.8.90-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:4412396548808ddfed3f17a467b104ba7751e6b58678a4b840675c56d21cf7ed", size = 9533318, upload-time = "2025-03-07T01:40:10.421Z" },
+     { url = "https://files.pythonhosted.org/packages/f8/02/2adcaa145158bf1a8295d83591d22e4103dbfd821bcaf6f3f53151ca4ffa/nvidia_cuda_cupti_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ea0cb07ebda26bb9b29ba82cda34849e73c166c18162d3913575b0c9db9a6182", size = 10248621, upload-time = "2025-03-07T01:40:21.213Z" },
+ ]
+ 
+ [[package]]
+-name = "nvidia-cuda-nvcc"
+-version = "13.3.73"
+-source = { registry = "https://pypi.org/simple" }
+-dependencies = [
+-    { name = "nvidia-cuda-crt", marker = "sys_platform == 'linux'" },
+-    { name = "nvidia-cuda-runtime", marker = "sys_platform == 'linux'" },
+-    { name = "nvidia-nvvm", marker = "sys_platform == 'linux'" },
+-]
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/5c/14/9f5cdc994d5431e2f08f62ffe34509e7feabd1f2e18517e2d7720c6ff0fd/nvidia_cuda_nvcc-13.3.73-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:70f250825355d2c3aa6c7a972a0ec00f020bad66d2679e527eb4336301c904aa", size = 39515578, upload-time = "2026-06-29T16:47:40.318Z" },
+-    { url = "https://files.pythonhosted.org/packages/83/19/e46ef3597ba47a9f8a91ab24533db42a600b659fc418dbe4af0b630bcb41/nvidia_cuda_nvcc-13.3.73-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:f483af83166c4fa356a21606076d553b0b4ceaebbd9912e537545080db695bdd", size = 44942138, upload-time = "2026-06-29T16:48:13.615Z" },
+-]
+-
+-[[package]]
+-name = "nvidia-cuda-nvrtc"
+-version = "13.3.33"
++name = "nvidia-cuda-nvcc-cu12"
++version = "12.9.86"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+-    { url = "https://files.pythonhosted.org/packages/8b/2c/86916c8a34dcdb0c3ddd1c0e30545041bd781184e437b9cb76fcda70560b/nvidia_cuda_nvrtc-13.3.33-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:82530788b8c6164a54d3fd9ae8bcca8893d397c4aeb998861982a03bbe41e204", size = 51110910, upload-time = "2026-05-26T16:38:16.116Z" },
+-    { url = "https://files.pythonhosted.org/packages/e7/b6/60a3641111d39ebfcfcd8b8bfd0290d7623c4b8b5f90952c2d84776f8ca4/nvidia_cuda_nvrtc-13.3.33-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:7b05ecda494c6dabc44231a608b060a71008a730d9dfda932cc508e6d29159e0", size = 49260054, upload-time = "2026-05-26T16:37:51.177Z" },
++    { url = "https://files.pythonhosted.org/packages/25/48/b54a06168a2190572a312bfe4ce443687773eb61367ced31e064953dd2f7/nvidia_cuda_nvcc_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:5d6a0d32fdc7ea39917c20065614ae93add6f577d840233237ff08e9a38f58f0", size = 40546229, upload-time = "2025-06-05T20:01:53.357Z" },
++    { url = "https://files.pythonhosted.org/packages/d6/5c/8cc072436787104bbbcbde1f76ab4a0d89e68f7cebc758dd2ad7913a43d0/nvidia_cuda_nvcc_cu12-12.9.86-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:44e1eca4d08926193a558d2434b1bf83d57b4d5743e0c431c0c83d51da1df62b", size = 39411138, upload-time = "2025-06-05T20:01:43.182Z" },
+ ]
+ 
+ [[package]]
+@@ -2291,15 +2238,7 @@ version = "12.8.93"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/05/6b/32f747947df2da6994e999492ab306a903659555dddc0fbdeb9d71f75e52/nvidia_cuda_nvrtc_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:a7756528852ef889772a84c6cd89d41dfa74667e24cca16bb31f8f061e3e9994", size = 88040029, upload-time = "2025-03-07T01:42:13.562Z" },
+-]
+-
+-[[package]]
+-name = "nvidia-cuda-runtime"
+-version = "13.3.29"
+-source = { registry = "https://pypi.org/simple" }
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/5f/e5/c1a221c8e6fecd071b80ea44c20fc253ae24f56e15e3f77cfbc3fb76e724/nvidia_cuda_runtime-13.3.29-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:73291e19c9dd919c140c91bda2f80b0eca487da5ee30a086ef7bc4918ecb90ea", size = 2356574, upload-time = "2026-05-26T16:29:56.333Z" },
+-    { url = "https://files.pythonhosted.org/packages/97/be/5699b6e642b372f7d24c59c2f41383e2696825e20bab85f7399c7c6a56f7/nvidia_cuda_runtime-13.3.29-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e04420616e72f563167a7733272992d7e6df6dc5cb54b2f94f9f1520ea9e30c1", size = 2339786, upload-time = "2026-05-26T16:30:21.584Z" },
++    { url = "https://files.pythonhosted.org/packages/eb/d1/e50d0acaab360482034b84b6e27ee83c6738f7d32182b987f9c7a4e32962/nvidia_cuda_nvrtc_cu12-12.8.93-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:fc1fec1e1637854b4c0a65fb9a8346b51dd9ee69e61ebaccc82058441f15bce8", size = 43106076, upload-time = "2025-03-07T01:41:59.817Z" },
+ ]
+ 
+ [[package]]
+@@ -2307,6 +2246,7 @@ name = "nvidia-cuda-runtime-cu12"
+ version = "12.8.90"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/7c/75/f865a3b236e4647605ea34cc450900854ba123834a5f1598e160b9530c3a/nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:52bf7bbee900262ffefe5e9d5a2a69a30d97e2bc5bb6cc866688caa976966e3d", size = 965265, upload-time = "2025-03-07T01:39:43.533Z" },
+     { url = "https://files.pythonhosted.org/packages/0d/9b/a997b638fcd068ad6e4d53b8551a7d30fe8b404d6f1804abf1df69838932/nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:adade8dcbd0edf427b7204d480d6066d33902cab2a4707dcfc48a2d0fd44ab90", size = 954765, upload-time = "2025-03-07T01:40:01.615Z" },
+ ]
+ 
+@@ -2315,44 +2255,22 @@ name = "nvidia-cudnn-cu12"
+ version = "9.10.2.21"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "nvidia-cublas-cu12", marker = "platform_machine != 'aarch64' and sys_platform == 'linux'" },
++    { name = "nvidia-cublas-cu12" },
+ ]
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/fa/41/e79269ce215c857c935fd86bcfe91a451a584dfc27f1e068f568b9ad1ab7/nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:c9132cc3f8958447b4910a1720036d9eff5928cc3179b0a51fb6d167c6cc87d8", size = 705026878, upload-time = "2025-06-06T21:52:51.348Z" },
+     { url = "https://files.pythonhosted.org/packages/ba/51/e123d997aa098c61d029f76663dedbfb9bc8dcf8c60cbd6adbe42f76d049/nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:949452be657fa16687d0930933f032835951ef0892b37d2d53824d1a84dc97a8", size = 706758467, upload-time = "2025-06-06T21:54:08.597Z" },
+ ]
+ 
+-[[package]]
+-name = "nvidia-cudnn-cu13"
+-version = "9.24.0.43"
+-source = { registry = "https://pypi.org/simple" }
+-dependencies = [
+-    { name = "nvidia-cublas", marker = "sys_platform == 'linux'" },
+-]
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/ca/30/7c257e3d5cb4fecb147b93895c66e29c93f8e76d74b45bb418ff0587c4ec/nvidia_cudnn_cu13-9.24.0.43-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:a6812a554a1ff0413e9c52b84c26c050380649ab9615f9c16bded368ce9f421f", size = 650976863, upload-time = "2026-07-02T16:23:39.248Z" },
+-    { url = "https://files.pythonhosted.org/packages/5c/ba/791cffd048fe5b044e620df55267e3e95c0e6e07d50b41e377c03dfc910f/nvidia_cudnn_cu13-9.24.0.43-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:71f181cd810e90f9b6023b01186fe82d13d65f0ec098581ee201d39fad769e4b", size = 553099438, upload-time = "2026-07-02T16:27:42.58Z" },
+-]
+-
+-[[package]]
+-name = "nvidia-cufft"
+-version = "12.3.0.29"
+-source = { registry = "https://pypi.org/simple" }
+-dependencies = [
+-    { name = "nvidia-nvjitlink", marker = "sys_platform == 'linux'" },
+-]
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/f9/bc/543e6dfbcb659ed07a94a72d8925c8b5688dabc1f616ab2f6575483a3cb6/nvidia_cufft-12.3.0.29-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:3c268ec73fdbfd22e42913dcef6e49e0c305ab09cd9848268a841cbe9f33f748", size = 184700143, upload-time = "2026-05-26T16:45:25.443Z" },
+-    { url = "https://files.pythonhosted.org/packages/e7/00/fab4a29fa1d7eb43bc6b94de4e86312c5e425d5582e58b9641300b9dffc7/nvidia_cufft-12.3.0.29-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:edb25c0626bd202ee5acc035b5dd361a3b89ed3b75a81a52df72c89150cb57c2", size = 184730406, upload-time = "2026-05-26T16:46:18.193Z" },
+-]
+-
+ [[package]]
+ name = "nvidia-cufft-cu12"
+ version = "11.3.3.83"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "nvidia-nvjitlink-cu12", marker = "platform_machine != 'aarch64' and sys_platform == 'linux'" },
++    { name = "nvidia-nvjitlink-cu12" },
+ ]
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/60/bc/7771846d3a0272026c416fbb7e5f4c1f146d6d80704534d0b187dd6f4800/nvidia_cufft_cu12-11.3.3.83-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:848ef7224d6305cdb2a4df928759dca7b1201874787083b6e7550dd6765ce69a", size = 193109211, upload-time = "2025-03-07T01:44:56.873Z" },
+     { url = "https://files.pythonhosted.org/packages/1f/13/ee4e00f30e676b66ae65b4f08cb5bcbb8392c03f54f2d5413ea99a5d1c80/nvidia_cufft_cu12-11.3.3.83-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:4d2dd21ec0b88cf61b62e6b43564355e5222e4a3fb394cac0db101f2dd0d4f74", size = 193118695, upload-time = "2025-03-07T01:45:27.821Z" },
+ ]
+ 
+@@ -2372,53 +2290,29 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/fb/aa/6584b56dc84ebe9cf93226a5cde4d99080c8e90ab40f0c27bda7a0f29aa1/nvidia_curand_cu12-10.3.9.90-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:b32331d4f4df5d6eefa0554c565b626c7216f87a06a4f56fab27c3b68a830ec9", size = 63619976, upload-time = "2025-03-07T01:46:23.323Z" },
+ ]
+ 
+-[[package]]
+-name = "nvidia-cusolver"
+-version = "12.2.6.9"
+-source = { registry = "https://pypi.org/simple" }
+-dependencies = [
+-    { name = "nvidia-cublas", marker = "sys_platform == 'linux'" },
+-    { name = "nvidia-cusparse", marker = "sys_platform == 'linux'" },
+-    { name = "nvidia-nvjitlink", marker = "sys_platform == 'linux'" },
+-]
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/13/bd/61dcd7917f64c9e81a35f939f1bf4ab6535adf712192e915fb472e5bbf6c/nvidia_cusolver-12.2.6.9-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:658ce9e6ed8a321033419fe6e55faf0f245a15aa23669eda03d7f2dcce436d73", size = 267275679, upload-time = "2026-06-29T16:59:54.924Z" },
+-    { url = "https://files.pythonhosted.org/packages/1c/3a/23e46a0919ba5ecf1a864400542a6c78d18c76893a0a77e1856e7033af31/nvidia_cusolver-12.2.6.9-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:e32cb40c8a4d3df475b556caaf6af5808ef064df7e291a049528a0d28017b674", size = 244667799, upload-time = "2026-06-29T17:00:42.543Z" },
+-]
+-
+ [[package]]
+ name = "nvidia-cusolver-cu12"
+ version = "11.7.3.90"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "nvidia-cublas-cu12", marker = "platform_machine != 'aarch64' and sys_platform == 'linux'" },
+-    { name = "nvidia-cusparse-cu12", marker = "platform_machine != 'aarch64' and sys_platform == 'linux'" },
+-    { name = "nvidia-nvjitlink-cu12", marker = "platform_machine != 'aarch64' and sys_platform == 'linux'" },
++    { name = "nvidia-cublas-cu12" },
++    { name = "nvidia-cusparse-cu12" },
++    { name = "nvidia-nvjitlink-cu12" },
+ ]
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/c8/32/f7cd6ce8a7690544d084ea21c26e910a97e077c9b7f07bf5de623ee19981/nvidia_cusolver_cu12-11.7.3.90-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:db9ed69dbef9715071232caa9b69c52ac7de3a95773c2db65bdba85916e4e5c0", size = 267229841, upload-time = "2025-03-07T01:46:54.356Z" },
+     { url = "https://files.pythonhosted.org/packages/85/48/9a13d2975803e8cf2777d5ed57b87a0b6ca2cc795f9a4f59796a910bfb80/nvidia_cusolver_cu12-11.7.3.90-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:4376c11ad263152bd50ea295c05370360776f8c3427b30991df774f9fb26c450", size = 267506905, upload-time = "2025-03-07T01:47:16.273Z" },
+ ]
+ 
+-[[package]]
+-name = "nvidia-cusparse"
+-version = "12.8.2.51"
+-source = { registry = "https://pypi.org/simple" }
+-dependencies = [
+-    { name = "nvidia-nvjitlink", marker = "sys_platform == 'linux'" },
+-]
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/ac/bc/925058f9343d93426864cbb113a3f5cf6db97a7d11642aaf4159b6f0c57a/nvidia_cusparse-12.8.2.51-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:00469fcf62c4d464a1225abd9b20864ecff35e3fbc9fb992572e83d358927755", size = 172868683, upload-time = "2026-06-29T17:01:23.244Z" },
+-    { url = "https://files.pythonhosted.org/packages/a6/dc/752e401a5d6fc5f1948cf190add5afc27e440e5ca08bc3fab66826c16213/nvidia_cusparse-12.8.2.51-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:65cbcc4e37a34fca4ee7df2fd57da103593842cda1bbb4a144664ecfe59873a5", size = 154538196, upload-time = "2026-06-29T17:02:06.078Z" },
+-]
+-
+ [[package]]
+ name = "nvidia-cusparse-cu12"
+ version = "12.5.8.93"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "nvidia-nvjitlink-cu12", marker = "platform_machine != 'aarch64' and sys_platform == 'linux'" },
++    { name = "nvidia-nvjitlink-cu12" },
+ ]
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/bc/f7/cd777c4109681367721b00a106f491e0d0d15cfa1fd59672ce580ce42a97/nvidia_cusparse_cu12-12.5.8.93-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:9b6c161cb130be1a07a27ea6923df8141f3c295852f4b260c65f18f3e0a091dc", size = 288117129, upload-time = "2025-03-07T01:47:40.407Z" },
+     { url = "https://files.pythonhosted.org/packages/c2/f5/e1854cb2f2bcd4280c44736c93550cc300ff4b8c95ebe370d0aa7d2b473d/nvidia_cusparse_cu12-12.5.8.93-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:1ec05d76bbbd8b61b06a80e1eaf8cf4959c3d4ce8e711b65ebd0443bb0ebb13b", size = 288216466, upload-time = "2025-03-07T01:48:13.779Z" },
+ ]
+ 
+@@ -2435,33 +2329,17 @@ name = "nvidia-nccl-cu12"
+ version = "2.27.5"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/bb/1c/857979db0ef194ca5e21478a0612bcdbbe59458d7694361882279947b349/nvidia_nccl_cu12-2.27.5-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:31432ad4d1fb1004eb0c56203dc9bc2178a1ba69d1d9e02d64a6938ab5e40e7a", size = 322400625, upload-time = "2025-06-26T04:11:04.496Z" },
+     { url = "https://files.pythonhosted.org/packages/6e/89/f7a07dc961b60645dbbf42e80f2bc85ade7feb9a491b11a1e973aa00071f/nvidia_nccl_cu12-2.27.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ad730cf15cb5d25fe849c6e6ca9eb5b76db16a80f13f425ac68d8e2e55624457", size = 322348229, upload-time = "2025-06-26T04:11:28.385Z" },
+ ]
+ 
+-[[package]]
+-name = "nvidia-nccl-cu13"
+-version = "2.31.2"
+-source = { registry = "https://pypi.org/simple" }
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/52/a0/530efd7db8857c0436868bb7df9764f09fde2bd4d1f0bae546eec9fc40d0/nvidia_nccl_cu13-2.31.2-py3-none-manylinux_2_18_aarch64.whl", hash = "sha256:b5563f8e2534f363d93ace022670ba016d3717e190ac4eba564d05fbbe8495b1", size = 252479893, upload-time = "2026-08-11T23:22:01.53Z" },
+-    { url = "https://files.pythonhosted.org/packages/14/fb/94933e00bb3dcfdf66ea3456739c6a51d322353f7cc64fa1f5f660e695ac/nvidia_nccl_cu13-2.31.2-py3-none-manylinux_2_18_x86_64.whl", hash = "sha256:0bcaf0308854cb55fcc35af72e2c83143f3b71e65a4e865e2c586b1cdcdb5ae0", size = 252442223, upload-time = "2026-08-11T23:22:40.341Z" },
+-]
+-
+-[[package]]
+-name = "nvidia-nvjitlink"
+-version = "13.3.33"
+-source = { registry = "https://pypi.org/simple" }
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/f0/ee/580ca6f29dcab0221db8706badca1bbbb084f1975c4d4e83329c3a7e31f0/nvidia_nvjitlink-13.3.33-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:26a6de7fb4c8fdaa7703d3dad720d6d427ddfea5c48a528fd97c11733ad830e5", size = 40742423, upload-time = "2026-05-26T16:54:51.613Z" },
+-    { url = "https://files.pythonhosted.org/packages/69/30/45414e35ff2eee7db3da037e5707037ccf9d2b5218ffbdb055ea4d5aa98a/nvidia_nvjitlink-13.3.33-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:ce48b37dfeb3cb1eae4cf85adacb47d7a6539ea2272870c9a3628ce275c2037e", size = 39168635, upload-time = "2026-05-26T16:54:13.906Z" },
+-]
+-
+ [[package]]
+ name = "nvidia-nvjitlink-cu12"
+ version = "12.8.93"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
+     { url = "https://files.pythonhosted.org/packages/f6/74/86a07f1d0f42998ca31312f998bd3b9a7eff7f52378f4f270c8679c77fb9/nvidia_nvjitlink_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:81ff63371a7ebd6e6451970684f916be2eab07321b73c9d244dc2b4da7f73b88", size = 39254836, upload-time = "2025-03-07T01:49:55.661Z" },
++    { url = "https://files.pythonhosted.org/packages/2a/a2/8cee5da30d13430e87bf99bb33455d2724d0a4a9cb5d7926d80ccb96d008/nvidia_nvjitlink_cu12-12.8.93-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:adccd7161ace7261e01bb91e44e88da350895c270d23f744f0820c818b7229e7", size = 38386204, upload-time = "2025-03-07T01:49:43.612Z" },
+ ]
+ 
+ [[package]]
+@@ -2469,21 +2347,10 @@ name = "nvidia-nvshmem-cu12"
+ version = "3.4.5"
+ source = { registry = "https://pypi.org/simple" }
+ wheels = [
++    { url = "https://files.pythonhosted.org/packages/1d/6a/03aa43cc9bd3ad91553a88b5f6fb25ed6a3752ae86ce2180221962bc2aa5/nvidia_nvshmem_cu12-3.4.5-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0b48363fc6964dede448029434c6abed6c5e37f823cb43c3bcde7ecfc0457e15", size = 138936938, upload-time = "2025-09-06T00:32:05.589Z" },
+     { url = "https://files.pythonhosted.org/packages/b5/09/6ea3ea725f82e1e76684f0708bbedd871fc96da89945adeba65c3835a64c/nvidia_nvshmem_cu12-3.4.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:042f2500f24c021db8a06c5eec2539027d57460e1c1a762055a6554f72c369bd", size = 139103095, upload-time = "2025-09-06T00:32:31.266Z" },
+ ]
+ 
+-[[package]]
+-name = "nvidia-nvshmem-cu13"
+-version = "3.7.2"
+-source = { registry = "https://pypi.org/simple" }
+-dependencies = [
+-    { name = "nvidia-cuda-cccl", marker = "sys_platform == 'linux'" },
+-]
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/81/11/1767ef120299972822a43aceffbc81ac813aad2089d817e36e4e12aa4c9c/nvidia_nvshmem_cu13-3.7.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0e748308b9e0a8a8d81859353f3e6c98fbe85a85f652a915a2ba60149a0bd124", size = 135174619, upload-time = "2026-07-17T19:24:15.404Z" },
+-    { url = "https://files.pythonhosted.org/packages/4f/4a/037dfbbafc96ad1828ef62326f27970cae2c0eb271cf5b8e6922f32a7427/nvidia_nvshmem_cu13-3.7.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:b9a4f843c62b5dded8ad33fd6d220e007dcd39f06cee549292f5ba14ce4c235c", size = 135397797, upload-time = "2026-07-17T19:25:26.4Z" },
+-]
+-
+ [[package]]
+ name = "nvidia-nvtx-cu12"
+ version = "12.8.90"
+@@ -2492,16 +2359,6 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/a2/eb/86626c1bbc2edb86323022371c39aa48df6fd8b0a1647bc274577f72e90b/nvidia_nvtx_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:5b17e2001cc0d751a5bc2c6ec6d26ad95913324a4adb86788c944f8ce9ba441f", size = 89954, upload-time = "2025-03-07T01:42:44.131Z" },
+ ]
+ 
+-[[package]]
+-name = "nvidia-nvvm"
+-version = "13.3.73"
+-source = { registry = "https://pypi.org/simple" }
+-wheels = [
+-    { url = "https://files.pythonhosted.org/packages/f3/e7/ff646aa6015c7e6d12aad234e68925c87b6681d8d18c3ac40535994a3b0d/nvidia_nvvm-13.3.73-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:0e28e0858a3475e11ac67d35301cd5bf82666a1c0dc4ec4e80ceaf3a5fd1dea8", size = 69250424, upload-time = "2026-06-29T17:08:07.453Z" },
+-    { url = "https://files.pythonhosted.org/packages/2f/05/35754a7105563fd9b496e5ee8e1acd986aef8258760c3cbccf419aee861a/nvidia_nvvm-13.3.73-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:e2bcdd5783b5481445f1f0e7170cb836cc0d72999839ba850bbba6dc97b76bb8", size = 66984478, upload-time = "2026-06-29T17:07:43.765Z" },
+-    { url = "https://files.pythonhosted.org/packages/ad/6b/d5756f485012b920475cbc01457c1b9a7d0485bfb04b92598c5e1ef3e9ab/nvidia_nvvm-13.3.73-py3-none-win_amd64.whl", hash = "sha256:b5c91dfa59ee4cee90b2dfb19c6203f31c914b9c9b5ca10726c2da7cf8ed401d", size = 59981103, upload-time = "2026-06-29T17:21:43.334Z" },
+-]
+-
+ [[package]]
+ name = "opencv-python-headless"
+ version = "4.11.0.86"
+@@ -2565,8 +2422,8 @@ dependencies = [
+     { name = "gymnasium" },
+     { name = "huggingface-hub" },
+     { name = "imageio" },
+-    { name = "jax", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, extra = ["cuda13"], marker = "python_full_version < '3.12'" },
+-    { name = "jax", version = "0.11.0", source = { registry = "https://pypi.org/simple" }, extra = ["cuda13"], marker = "python_full_version >= '3.12'" },
++    { name = "jax", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, extra = ["cuda12"], marker = "python_full_version < '3.12'" },
++    { name = "jax", version = "0.11.0", source = { registry = "https://pypi.org/simple" }, extra = ["cuda12"], marker = "python_full_version >= '3.12'" },
+     { name = "lerobot" },
+     { name = "matplotlib" },
+     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+@@ -2593,7 +2450,7 @@ requires-dist = [
+     { name = "gymnasium", specifier = ">=1.0" },
+     { name = "huggingface-hub", specifier = ">=0.34.2" },
+     { name = "imageio" },
+-    { name = "jax", extras = ["cuda13"], specifier = ">=0.4.30" },
++    { name = "jax", extras = ["cuda12"], specifier = ">=0.4.30" },
+     { name = "lerobot", specifier = ">=0.4.4" },
+     { name = "matplotlib", specifier = ">=3.9" },
+     { name = "numpy", specifier = ">=1.26" },
+@@ -3242,10 +3099,10 @@ name = "pyobjc-framework-applicationservices"
+ version = "12.2.1"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "pyobjc-core", marker = "sys_platform == 'darwin'" },
+-    { name = "pyobjc-framework-cocoa", marker = "sys_platform == 'darwin'" },
+-    { name = "pyobjc-framework-coretext", marker = "sys_platform == 'darwin'" },
+-    { name = "pyobjc-framework-quartz", marker = "sys_platform == 'darwin'" },
++    { name = "pyobjc-core" },
++    { name = "pyobjc-framework-cocoa" },
++    { name = "pyobjc-framework-coretext" },
++    { name = "pyobjc-framework-quartz" },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/5e/4d/0ebdd8144aba94b8fe9828ccee5616a4bf53d1f8bc51cff55f3cce86d695/pyobjc_framework_applicationservices-12.2.1.tar.gz", hash = "sha256:048ea663c9ac75c44a15dc7d5b8d78cbb4c97bf1c76e83835e8d5498e184001f", size = 109342, upload-time = "2026-06-19T16:19:46.149Z" }
+ wheels = [
+@@ -3264,7 +3121,7 @@ name = "pyobjc-framework-cocoa"
+ version = "12.2.1"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "pyobjc-core", marker = "sys_platform == 'darwin'" },
++    { name = "pyobjc-core" },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/51/34/fbe38a204643aa4e1b91391cdce07a34da565a69171ebcad08de7438a556/pyobjc_framework_cocoa-12.2.1.tar.gz", hash = "sha256:b94b37fe5730e5ae1fb0052912cd174e6ec329b0bfba4a012ae5db1014b5864b", size = 3125751, upload-time = "2026-06-19T16:20:05.159Z" }
+ wheels = [
+@@ -3283,9 +3140,9 @@ name = "pyobjc-framework-coretext"
+ version = "12.2.1"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "pyobjc-core", marker = "sys_platform == 'darwin'" },
+-    { name = "pyobjc-framework-cocoa", marker = "sys_platform == 'darwin'" },
+-    { name = "pyobjc-framework-quartz", marker = "sys_platform == 'darwin'" },
++    { name = "pyobjc-core" },
++    { name = "pyobjc-framework-cocoa" },
++    { name = "pyobjc-framework-quartz" },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/5a/9c/4c7f452059dc1d3845b8e627b9113c247a997b9b07518e848c2ab7ff3149/pyobjc_framework_coretext-12.2.1.tar.gz", hash = "sha256:af740e784d7c592c34025ec7165f4f6c1a69b5a2d9075f06e41e4f77c212aed2", size = 97349, upload-time = "2026-06-19T16:20:22.508Z" }
+ wheels = [
+@@ -3304,8 +3161,8 @@ name = "pyobjc-framework-quartz"
+ version = "12.2.1"
+ source = { registry = "https://pypi.org/simple" }
+ dependencies = [
+-    { name = "pyobjc-core", marker = "sys_platform == 'darwin'" },
+-    { name = "pyobjc-framework-cocoa", marker = "sys_platform == 'darwin'" },
++    { name = "pyobjc-core" },
++    { name = "pyobjc-framework-cocoa" },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/3b/f6/2a8b84dbf1fe7c04dd96ea73d991678d4e09a909f51971ecc51629bb2ab4/pyobjc_framework_quartz-12.2.1.tar.gz", hash = "sha256:b3b8b6f71e66147f8ff9e6213864cc8527e3a0b1ee90835b93ce221f4802d9b0", size = 3215521, upload-time = "2026-06-19T16:21:30.199Z" }
+ wheels = [
+@@ -3654,7 +3511,7 @@ resolution-markers = [
+     "python_full_version < '3.12' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ dependencies = [
+-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
++    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" } },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/7a/97/5a3609c4f8d58b039179648e62dd220f89864f56f7357f5d4f45c29eb2cc/scipy-1.17.1.tar.gz", hash = "sha256:95d8e012d8cb8816c226aef832200b1d45109ed4464303e997c5b13122b297c0", size = 30573822, upload-time = "2026-02-23T00:26:24.851Z" }
+ wheels = [
+@@ -3726,14 +3583,14 @@ version = "1.18.0"
+ source = { registry = "https://pypi.org/simple" }
+ resolution-markers = [
+     "python_full_version >= '3.14' and sys_platform == 'darwin'",
+-    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+     "python_full_version >= '3.14' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+-    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version >= '3.14' and sys_platform == 'win32'",
+     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+     "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
++    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
++    "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
++    "python_full_version == '3.13.*' and platform_machine != 'aarch64' and sys_platform == 'linux'",
+     "python_full_version == '3.13.*' and sys_platform == 'win32'",
+     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
+     "python_full_version == '3.13.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+@@ -3745,7 +3602,7 @@ resolution-markers = [
+     "python_full_version == '3.12.*' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+ ]
+ dependencies = [
+-    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
++    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" } },
+ ]
+ sdist = { url = "https://files.pythonhosted.org/packages/a7/25/c2700dfaf6442b4effaa91af24ebce5dc9d31bb4a69706313aae70d72cd0/scipy-1.18.0.tar.gz", hash = "sha256:67b2ad2ad54c72ca6d04975a9b2df8c3638c34ddd5b28738e94fc2b57929d378", size = 30774447, upload-time = "2026-06-19T15:01:43.456Z" }
+ wheels = [

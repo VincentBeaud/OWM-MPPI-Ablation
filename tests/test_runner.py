@@ -1,0 +1,185 @@
+import argparse
+from pathlib import Path
+from types import SimpleNamespace
+
+import jax
+import numpy as np
+import pytest
+from owm_envs.envs.iss.config import ISSConfig
+
+from owm_mppi import runner
+from owm_mppi.cli import RunSettings
+from owm_mppi.experiment import (
+    DockingPortChoice,
+    MPPIExperimentConfig,
+    docking_port_id,
+)
+from owm_mppi.runtime import RuntimeDevices
+
+
+def test_stagnation_escape_activates_then_clears_after_displacement():
+    tracker = runner.StagnationEscapeTracker(
+        np.asarray([0.0, 0.0, 0.0]),
+        np.asarray([10.0, 0.0, 0.0]),
+        window_steps=3,
+        progress_threshold_m=0.25,
+        minimum_distance_m=5.0,
+        escape_distance_m=1.0,
+    )
+    position = np.asarray([0.0, 0.0, 0.0])
+    goal = np.asarray([10.0, 0.0, 0.0])
+
+    assert tracker.update(position, goal) is None
+    assert tracker.update(position, goal) is None
+    assert tracker.update(position, goal) == "activated"
+    np.testing.assert_array_equal(tracker.escape_anchor, position)
+    assert tracker.update(np.asarray([0.0, 0.5, 0.0]), goal) is None
+    assert tracker.update(np.asarray([0.0, 1.0, 0.0]), goal) == "cleared"
+    assert tracker.escape_anchor is None
+
+
+def test_stagnation_escape_resets_on_progress_and_is_disabled_near_port():
+    tracker = runner.StagnationEscapeTracker(
+        np.asarray([0.0, 0.0, 0.0]),
+        np.asarray([10.0, 0.0, 0.0]),
+        window_steps=2,
+        progress_threshold_m=0.25,
+        minimum_distance_m=5.0,
+        escape_distance_m=1.0,
+    )
+    goal = np.asarray([10.0, 0.0, 0.0])
+
+    assert tracker.update(np.asarray([0.0, 0.0, 0.0]), goal) is None
+    assert tracker.update(np.asarray([0.3, 0.0, 0.0]), goal) is None
+    assert tracker.update(np.asarray([0.3, 0.0, 0.0]), goal) is None
+    assert tracker.update(np.asarray([0.3, 0.0, 0.0]), goal) == "activated"
+
+    near_port = np.asarray([6.0, 0.0, 0.0])
+    assert tracker.update(near_port, goal) == "cleared"
+    for _ in range(5):
+        assert tracker.update(near_port, goal) is None
+
+
+def test_create_environment_uses_profile_steps_as_environment_limit(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    captured = {}
+    fake_env = object()
+
+    def fake_make(env_id, *, cfg, render_mode):
+        captured["env_id"] = env_id
+        captured["cfg"] = cfg
+        captured["render_mode"] = render_mode
+        return fake_env
+
+    monkeypatch.setattr(runner.gym, "make", fake_make)
+    cpu = jax.devices("cpu")[0]
+    settings = RunSettings(
+        profile=MPPIExperimentConfig(steps=20_000, target_port=None),
+        run_config_path=root / "run.toml",
+        env_config_path=(
+            root
+            / "experiments"
+            / "parameter-tuning-1"
+            / "config"
+            / "reward.toml"
+        ),
+        experiment_name="step-limit-test",
+        render_path=None,
+        env_device="cpu",
+    )
+    runtime = RuntimeDevices(
+        gpu_index=None,
+        devices=[cpu],
+        backend="cpu",
+        environment_device=cpu,
+    )
+
+    env, cfg = runner.create_environment(
+        settings, runtime, argparse.ArgumentParser()
+    )
+    expected_cfg = ISSConfig.load(settings.env_config_path)
+
+    assert env is fake_env
+    assert cfg.max_steps == 20_000
+    assert captured["cfg"].max_steps == 20_000
+    assert cfg.reward_weights == expected_cfg.reward_weights
+    assert cfg.reward_shaping == expected_cfg.reward_shaping
+
+
+def test_parameter_tuning_profile_configures_stagnation_and_close_in_noise():
+    root = Path(__file__).resolve().parents[1]
+    profile = MPPIExperimentConfig.from_toml(
+        root
+        / "experiments"
+        / "parameter-tuning-1"
+        / "config"
+        / "run.toml"
+    )
+
+    assert profile.stagnation_window_steps == 200
+    assert profile.stagnation_escape_weight == 3.0
+    assert profile.noise_close_in_min_scale == 0.1
+    assert profile.target_port is DockingPortChoice.HARMONY_FORWARD_PMA2
+
+
+@pytest.mark.parametrize(
+    ("choice", "canonical_id"),
+    [
+        ("harmony_forward_pma2", "harmony_fwd_pma2"),
+        ("harmony_zenith", "harmony_zenith_cbm"),
+        ("harmony_nadir", "harmony_nadir_cbm"),
+        ("zvezda_aft", "zvezda_aft"),
+        ("poisk_zenith", "poisk_zenith"),
+        ("pirs_nadir", "pirs_nadir"),
+        ("rassvet_nadir", "rassvet_nadir"),
+        ("unity_nadir", "unity_nadir_cbm"),
+    ],
+)
+def test_readable_port_choices_map_to_environment_ids(choice, canonical_id):
+    profile = MPPIExperimentConfig(target_port=choice)
+    assert docking_port_id(profile.target_port) == canonical_id
+
+
+def test_port_choice_accepts_legacy_environment_id():
+    profile = MPPIExperimentConfig(target_port="harmony_fwd_pma2")
+    assert profile.target_port is DockingPortChoice.HARMONY_FORWARD_PMA2
+
+
+def test_invalid_port_choice_is_rejected():
+    with pytest.raises(ValueError):
+        MPPIExperimentConfig(target_port="unknown_port")
+
+
+def test_create_planner_accepts_an_injected_rollout_model(monkeypatch):
+    captured = {}
+    custom_model = object()
+
+    class PlannerFactory:
+        def __init__(self, rollout_model, *_args, **_kwargs):
+            captured["rollout_model"] = rollout_model
+
+    monkeypatch.setattr(runner, "DirectMPPI", PlannerFactory)
+    env = SimpleNamespace(
+        unwrapped=SimpleNamespace(dynamics=object(), cfg=ISSConfig()),
+        action_space=SimpleNamespace(
+            low=np.full(6, -1.0, dtype=np.float32),
+            high=np.full(6, 1.0, dtype=np.float32),
+        ),
+    )
+    settings = RunSettings(
+        profile=MPPIExperimentConfig(),
+        run_config_path=Path("run.toml"),
+        env_config_path=Path("reward.toml"),
+        experiment_name="model-injection-test",
+        render_path=None,
+        env_device="cpu",
+    )
+
+    runner.create_planner(
+        env,
+        settings,
+        np.ones(6, dtype=np.float32),
+        rollout_model=custom_model,
+    )
+
+    assert captured["rollout_model"] is custom_model

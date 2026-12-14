@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Rendered run videos are large; keep the adjacent JSON diagnostics.
+*.mp4
