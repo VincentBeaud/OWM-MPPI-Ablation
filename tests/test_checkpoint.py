@@ -112,6 +112,30 @@ def test_cli_accepts_readable_port_choice():
     assert settings.profile.target_port is DockingPortChoice.UNITY_NADIR
 
 
+def test_cli_selects_pinned_owm_rollouts_and_native_cadence():
+    project_root = Path(__file__).resolve().parents[1]
+    parser, args = parse_args(
+        project_root,
+        [
+            "--rollout-model",
+            "owm",
+            "--model-repo",
+            "sislaboratory/owm-wm-coop",
+            "--model-revision",
+            "checkpoint-sha",
+            "--simulation-steps-per-action",
+            "5",
+        ],
+    )
+
+    settings = load_run_settings(args, parser)
+
+    assert settings.profile.rollout_model == "owm"
+    assert settings.profile.model_repo == "sislaboratory/owm-wm-coop"
+    assert settings.profile.model_revision == "checkpoint-sha"
+    assert settings.profile.simulation_steps_per_action == 5
+
+
 def test_render_without_path_uses_selected_experiment_results():
     project_root = Path(__file__).resolve().parents[1]
     freeze_config = (

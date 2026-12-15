@@ -8,9 +8,14 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .planner import DirectMPPI, MPPIResult, RolloutModel
+    from .planner import (
+        BatchedRolloutModel,
+        DirectMPPI,
+        MPPIResult,
+        RolloutModel,
+    )
 
-__all__ = ["DirectMPPI", "MPPIResult", "RolloutModel"]
+__all__ = ["BatchedRolloutModel", "DirectMPPI", "MPPIResult", "RolloutModel"]
 
 
 def __getattr__(name: str) -> Any:

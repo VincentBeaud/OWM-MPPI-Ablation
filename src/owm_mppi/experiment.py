@@ -5,7 +5,7 @@ from __future__ import annotations
 import tomllib
 from enum import Enum
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -85,6 +85,10 @@ class InitialStateOverrides(BaseModel):
 class MPPIExperimentConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    rollout_model: Literal["simulator", "owm"] = "simulator"
+    model_repo: str = "sislaboratory/owm-wm-coop"
+    model_revision: str | None = "3ef1bd3ca30496deb6a91db15b13dbc1f1f349f7"
+    simulation_steps_per_action: int | None = Field(default=None, ge=1)
     seed: int = 0
     steps: int = Field(default=7200, ge=1)
     horizon: int = Field(default=64, ge=1)

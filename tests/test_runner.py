@@ -183,3 +183,81 @@ def test_create_planner_accepts_an_injected_rollout_model(monkeypatch):
     )
 
     assert captured["rollout_model"] is custom_model
+
+
+def test_planning_loop_executes_each_action_for_configured_repeat_count():
+    class FakeEnvironment:
+        action_space = SimpleNamespace(shape=(6,))
+
+        def __init__(self):
+            self.steps = 0
+
+        def step(self, action):
+            assert action.shape == (6,)
+            self.steps += 1
+            return state, 0.0, False, False, {"success": False}
+
+    class FakePlanner:
+        simulation_steps_per_action = 5
+        rollout_model = object()
+
+        def plan(self, *_args, **_kwargs):
+            return runner.MPPIResult(
+                actions=np.zeros((2, 6), dtype=np.float32),
+                returns=np.zeros(2, dtype=np.float32),
+                effective_sample_size=1.0,
+                best_candidate_terms={},
+                distance_noise_scale=1.0,
+                noise_scale=1.0,
+                speed_cap_m_s=1.0,
+                predicted_collision_rollouts=0,
+                collision_resampled=False,
+            )
+
+    state = np.asarray(
+        [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        dtype=np.float32,
+    )
+    env = FakeEnvironment()
+    cpu = jax.devices("cpu")[0]
+    settings = RunSettings(
+        profile=MPPIExperimentConfig(
+            steps=12,
+            horizon=2,
+            chunk=2,
+            target_port=None,
+        ),
+        run_config_path=Path("run.toml"),
+        env_config_path=Path("reward.toml"),
+        experiment_name="action-repeat-test",
+        render_path=None,
+        env_device="cpu",
+    )
+    runtime = RuntimeDevices(
+        gpu_index=None,
+        devices=[cpu],
+        backend="cpu",
+        environment_device=cpu,
+    )
+    start = runner.EpisodeStart(
+        state=state,
+        goal_pose=np.asarray(
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32
+        ),
+        target_port=None,
+        conditions={},
+    )
+
+    result = runner.run_planning_loop(
+        env,
+        FakePlanner(),
+        start,
+        {"success": False},
+        settings,
+        runtime,
+        None,
+        runner.RunLogger(),
+    )
+
+    assert env.steps == 12
+    assert result.completed_steps == 12

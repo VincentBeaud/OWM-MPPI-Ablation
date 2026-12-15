@@ -18,7 +18,12 @@ from owm_envs.envs.iss.config import ISSConfig
 
 from .cli import RunSettings
 from .experiment import docking_port_id
-from .planner import DirectMPPI, MPPIResult, RolloutModel
+from .planner import (
+    BatchedRolloutModel,
+    DirectMPPI,
+    MPPIResult,
+    RolloutModel,
+)
 from .runtime import RuntimeDevices
 
 
@@ -41,6 +46,7 @@ class EpisodeStart:
     goal_pose: np.ndarray
     target_port: str | None
     conditions: dict[str, object]
+    model_frame: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,8 @@ def create_environment(
     cfg_values["physics"]["start_radius_range_m"] = (
         settings.profile.start_radius_range_m
     )
+    if settings.profile.rollout_model == "owm":
+        cfg_values["render_view"] = "DRAGON_FPV"
     port_id = docking_port_id(settings.profile.target_port)
     if port_id is not None:
         configured_port = next(
@@ -168,7 +176,14 @@ def create_environment(
         env = gym.make(
             "ISS-Docking-v1",
             cfg=cfg,
-            render_mode="rgb_array" if settings.render_path is not None else None,
+            render_mode=(
+                "rgb_array"
+                if (
+                    settings.render_path is not None
+                    or settings.profile.rollout_model == "owm"
+                )
+                else None
+            ),
         )
     return env, cfg
 
@@ -201,6 +216,34 @@ def create_video_writer(env: gym.Env, render_path: Path | None) -> Any | None:
     )
 
 
+def owm_reconstruction_path(render_path: Path) -> Path:
+    """Name the predicted-camera video beside the run's ordinary video and JSON."""
+    return render_path.with_name(
+        f"{render_path.stem}-owm-reconstruction{render_path.suffix}"
+    )
+
+
+def create_owm_reconstruction_writer(
+    env: gym.Env, render_path: Path | None, steps_per_model_action: int
+) -> tuple[Any | None, Path | None]:
+    if render_path is None:
+        return None, None
+    reconstruction_path = owm_reconstruction_path(render_path)
+    if reconstruction_path.exists():
+        raise FileExistsError(
+            f"OWM reconstruction video already exists: {reconstruction_path}"
+        )
+    reconstruction_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = imageio.get_writer(
+        reconstruction_path,
+        fps=env.metadata["render_fps"] / steps_per_model_action,
+        codec="libx264",
+        pixelformat="yuv420p",
+        macro_block_size=2,
+    )
+    return writer, reconstruction_path
+
+
 def reset_episode(
     env: gym.Env,
     settings: RunSettings,
@@ -220,8 +263,11 @@ def reset_episode(
         selected_target_port = str(selected_target_port)
     state = np.asarray(observation[:13], dtype=np.float32)
     goal_pose = np.asarray(info["goal_pose"], dtype=np.float32)
-    if video_writer is not None:
-        video_writer.append_data(env.render())
+    model_frame = None
+    if video_writer is not None or settings.profile.rollout_model == "owm":
+        model_frame = env.render()
+        if video_writer is not None:
+            video_writer.append_data(model_frame)
 
     return (
         EpisodeStart(
@@ -235,6 +281,7 @@ def reset_episode(
                 "goal_pose": goal_pose.tolist(),
                 "target_port": selected_target_port,
             },
+            model_frame=model_frame,
         ),
         info,
     )
@@ -269,11 +316,30 @@ def create_planner(
     settings: RunSettings,
     action_std: np.ndarray,
     *,
-    rollout_model: RolloutModel | None = None,
+    rollout_model: RolloutModel | BatchedRolloutModel | None = None,
 ) -> DirectMPPI:
     """Create a planner with an injected model or the environment dynamics."""
     task_env = env.unwrapped
     profile = settings.profile
+    model_action_repeat = getattr(
+        rollout_model, "simulation_steps_per_model_step", None
+    )
+    if (
+        profile.rollout_model == "owm"
+        and model_action_repeat is not None
+        and profile.simulation_steps_per_action is not None
+        and profile.simulation_steps_per_action != model_action_repeat
+    ):
+        raise ValueError(
+            "OWM action cadence must match the checkpoint subsample "
+            f"({model_action_repeat}), got "
+            f"{profile.simulation_steps_per_action}"
+        )
+    simulation_steps_per_action = profile.simulation_steps_per_action
+    if simulation_steps_per_action is None:
+        simulation_steps_per_action = int(
+            getattr(rollout_model, "simulation_steps_per_model_step", 1)
+        )
     return DirectMPPI(
         task_env.dynamics if rollout_model is None else rollout_model,
         task_env.cfg,
@@ -289,6 +355,7 @@ def create_planner(
         noise_close_in_min_scale=profile.noise_close_in_min_scale,
         stagnation_escape_distance_m=profile.stagnation_escape_distance_m,
         stagnation_escape_weight=profile.stagnation_escape_weight,
+        simulation_steps_per_action=simulation_steps_per_action,
     )
 
 
@@ -297,9 +364,14 @@ def build_run_parameters(
     runtime: RuntimeDevices,
     initial_action: np.ndarray,
     target_port: str | None,
+    simulation_steps_per_action: int | None = None,
 ) -> dict[str, object]:
     """Build the effective configuration recorded in the JSON sidecar."""
     profile = settings.profile
+    if simulation_steps_per_action is None:
+        simulation_steps_per_action = profile.simulation_steps_per_action or (
+            5 if profile.rollout_model == "owm" else 1
+        )
     return {
         "seed": profile.seed,
         "steps": profile.steps,
@@ -346,6 +418,17 @@ def build_run_parameters(
         "target_pose_override": (
             None if profile.target_port is not None else profile.target_pose
         ),
+        "rollout_model": profile.rollout_model,
+        "model_repo": (
+            profile.model_repo if profile.rollout_model == "owm" else None
+        ),
+        "model_revision": (
+            profile.model_revision if profile.rollout_model == "owm" else None
+        ),
+        "model_simulation_steps_per_step": (
+            simulation_steps_per_action
+        ),
+        "simulation_steps_per_action": simulation_steps_per_action,
     }
 
 
@@ -354,11 +437,26 @@ def log_run_header(
     settings: RunSettings,
     runtime: RuntimeDevices,
     start: EpisodeStart,
+    simulation_steps_per_action: int | None = None,
 ) -> None:
     """Print the effective scenario, planner, state, and device settings."""
     profile = settings.profile
     logger.log("environment: ISS-Docking-v1")
     logger.log(f"experiment: {settings.experiment_name}")
+    logger.log(f"rollout model: {profile.rollout_model}")
+    if profile.rollout_model == "owm":
+        logger.log(
+            f"OWM checkpoint: {profile.model_repo}"
+            + (
+                f"@{profile.model_revision}"
+                if profile.model_revision is not None
+                else ""
+            )
+        )
+        logger.log(
+            "simulator steps per MPPI action: "
+            f"{simulation_steps_per_action or profile.simulation_steps_per_action or 5}"
+        )
     logger.log(f"run config: {settings.run_config_path}")
     logger.log(f"reward config: {settings.env_config_path}")
     logger.log(f"start radius range: {profile.start_radius_range_m} m")
@@ -447,11 +545,19 @@ def run_planning_loop(
     runtime: RuntimeDevices,
     video_writer: Any | None,
     logger: RunLogger,
+    reconstruction_video_writer: Any | None = None,
 ) -> EpisodeResult:
     """Plan, execute each receding-horizon prefix, and collect diagnostics."""
     profile = settings.profile
     state = start.state
     goal_pose = start.goal_pose
+    model_action_repeat = planner.simulation_steps_per_action
+    if model_action_repeat < 1:
+        raise ValueError("model simulation-step repeat must be positive")
+    if hasattr(planner.rollout_model, "initialize_context"):
+        if start.model_frame is None:
+            raise RuntimeError("OWM rollout requires an initial camera frame")
+        planner.rollout_model.initialize_context(state, start.model_frame)
     nominal_actions = np.repeat(
         np.asarray(profile.initial_action, dtype=np.float32)[None, :],
         profile.horizon,
@@ -484,7 +590,27 @@ def run_planning_loop(
             plan_key,
             stagnation_escape_anchor=escape_anchor,
         )
-        count = min(profile.chunk, profile.steps - completed_steps)
+        reconstructed_frames = None
+        if reconstruction_video_writer is not None:
+            reconstruct_camera = getattr(
+                planner.rollout_model, "reconstruct_camera", None
+            )
+            if reconstruct_camera is None:
+                raise TypeError(
+                    "OWM reconstruction output requires a rollout model with "
+                    "reconstruct_camera()"
+                )
+            reconstructed_frames = reconstruct_camera(
+                state,
+                result.actions[: min(profile.chunk, result.actions.shape[0])][
+                    None, ...
+                ],
+            )[0]
+        count = min(
+            profile.chunk,
+            (profile.steps - completed_steps + model_action_repeat - 1)
+            // model_action_repeat,
+        )
         plan_logs.append(
             {
                 "step": completed_steps,
@@ -531,19 +657,39 @@ def run_planning_loop(
             f"best_candidate_terms=[{term_summary}]"
         )
 
-        for action in result.actions[:count]:
-            with jax.default_device(runtime.environment_device):
-                observation, _, terminated, truncated, info = env.step(action)
-            state = np.asarray(observation[:13], dtype=np.float32)
-            completed_steps += 1
-            stagnation_event = stagnation.update(state[:3], goal_pose[:3])
-            if stagnation_event is not None:
-                logger.log(
-                    f"stagnation escape {stagnation_event} "
-                    f"at step {completed_steps}"
+        for action_index, action in enumerate(result.actions[:count]):
+            model_frame = None
+            repeated_steps = min(
+                model_action_repeat, profile.steps - completed_steps
+            )
+            for _ in range(repeated_steps):
+                with jax.default_device(runtime.environment_device):
+                    observation, _, terminated, truncated, info = env.step(action)
+                state = np.asarray(observation[:13], dtype=np.float32)
+                completed_steps += 1
+                stagnation_event = stagnation.update(state[:3], goal_pose[:3])
+                if stagnation_event is not None:
+                    logger.log(
+                        f"stagnation escape {stagnation_event} "
+                        f"at step {completed_steps}"
+                    )
+                if video_writer is not None:
+                    model_frame = env.render()
+                    video_writer.append_data(model_frame)
+                if terminated or truncated:
+                    break
+            if hasattr(planner.rollout_model, "record_transition"):
+                if model_frame is None:
+                    model_frame = env.render()
+                planner.rollout_model.record_transition(action, state, model_frame)
+            if (
+                reconstruction_video_writer is not None
+                and reconstructed_frames is not None
+                and action_index < len(reconstructed_frames)
+            ):
+                reconstruction_video_writer.append_data(
+                    reconstructed_frames[action_index]
                 )
-            if video_writer is not None:
-                video_writer.append_data(env.render())
             if terminated or truncated:
                 break
 
@@ -604,6 +750,7 @@ def write_video_sidecar(
     result: EpisodeResult,
     final_success: bool,
     logger: RunLogger,
+    reconstruction_video_path: Path | None = None,
 ) -> None:
     """Write configuration, episode diagnostics, and output beside the video."""
     render_path = settings.render_path
@@ -632,6 +779,8 @@ def write_video_sidecar(
         "video": str(render_path),
         "printed_output": logger.messages,
     }
+    if reconstruction_video_path is not None:
+        run_log["owm_reconstruction_video"] = str(reconstruction_video_path)
     json_path.write_text(json.dumps(run_log, indent=2) + "\n", encoding="utf-8")
 
 
@@ -640,12 +789,28 @@ def run_experiment(
     runtime: RuntimeDevices,
     parser: argparse.ArgumentParser,
     *,
-    rollout_model: RolloutModel | None = None,
+    rollout_model: RolloutModel | BatchedRolloutModel | None = None,
 ) -> None:
     """Run MPPI with the environment dynamics or an injected rollout model."""
     env, cfg = create_environment(settings, runtime, parser)
     video_writer = None
+    reconstruction_video_writer = None
+    reconstruction_video_path = None
     try:
+        if rollout_model is None and settings.profile.rollout_model == "owm":
+            from .owm_model import load_owm_rollout, local_model_path
+
+            model_device = (
+                f"cuda:{runtime.gpu_index or 0}"
+                if runtime.backend == "gpu"
+                else "cpu"
+            )
+            rollout_model = load_owm_rollout(
+                local_model_path(settings.profile.model_repo),
+                settings.profile.model_revision,
+                model_device,
+                settings.profile.seed,
+            )
         logger = RunLogger()
         try:
             action_std = build_action_std(settings, env)
@@ -663,10 +828,25 @@ def run_experiment(
         planner = create_planner(
             env, settings, action_std, rollout_model=rollout_model
         )
+        if settings.profile.rollout_model == "owm":
+            (
+                reconstruction_video_writer,
+                reconstruction_video_path,
+            ) = create_owm_reconstruction_writer(
+                env,
+                settings.render_path,
+                planner.simulation_steps_per_action,
+            )
         parameters = build_run_parameters(
-            settings, runtime, initial_action, start.target_port
+            settings,
+            runtime,
+            initial_action,
+            start.target_port,
+            planner.simulation_steps_per_action,
         )
-        log_run_header(logger, settings, runtime, start)
+        log_run_header(
+            logger, settings, runtime, start, planner.simulation_steps_per_action
+        )
         result = run_planning_loop(
             env,
             planner,
@@ -676,6 +856,7 @@ def run_experiment(
             runtime,
             video_writer,
             logger,
+            reconstruction_video_writer,
         )
         final_success = log_run_result(logger, result)
         if settings.render_path is not None:
@@ -683,6 +864,10 @@ def run_experiment(
             logger.log(
                 f"JSON log: {settings.render_path.with_suffix('.json')}"
             )
+            if reconstruction_video_path is not None:
+                logger.log(
+                    f"OWM reconstructed camera: {reconstruction_video_path}"
+                )
             write_video_sidecar(
                 settings,
                 cfg,
@@ -691,9 +876,12 @@ def run_experiment(
                 result,
                 final_success,
                 logger,
+                reconstruction_video_path,
             )
     finally:
         try:
+            if reconstruction_video_writer is not None:
+                reconstruction_video_writer.close()
             if video_writer is not None:
                 video_writer.close()
         finally:

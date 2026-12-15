@@ -1,5 +1,5 @@
 diff --git a/pyproject.toml b/pyproject.toml
-index 5575700..b82fd5d 100644
+index 5575700..9e5da87 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
 @@ -11,7 +11,7 @@ requires-python = ">=3.11"
@@ -12,7 +12,7 @@ index 5575700..b82fd5d 100644
      "numpy>=1.26",
      "pydantic>=2.0",
 diff --git a/src/owm_envs/envs/common/config.py b/src/owm_envs/envs/common/config.py
-index f1bfee0..39b1e43 100644
+index f1bfee0..18dd999 100644
 --- a/src/owm_envs/envs/common/config.py
 +++ b/src/owm_envs/envs/common/config.py
 @@ -15,11 +15,11 @@ from __future__ import annotations
@@ -137,7 +137,7 @@ index f1bfee0..39b1e43 100644
  
  class ObservationConfig(ConfigModel):
 diff --git a/src/owm_envs/envs/common/reward.py b/src/owm_envs/envs/common/reward.py
-index e48a2fc..a385293 100644
+index e48a2fc..08faf3e 100644
 --- a/src/owm_envs/envs/common/reward.py
 +++ b/src/owm_envs/envs/common/reward.py
 @@ -63,6 +63,8 @@ get `cfg.dock`.
@@ -459,7 +459,7 @@ index e48a2fc..a385293 100644
 +        escape=w.escape * events.escaped.astype(jnp.float32),
 +    )
 diff --git a/src/owm_envs/envs/iss/env.py b/src/owm_envs/envs/iss/env.py
-index 3914313..bab8be4 100644
+index 3914313..2509ead 100644
 --- a/src/owm_envs/envs/iss/env.py
 +++ b/src/owm_envs/envs/iss/env.py
 @@ -20,6 +20,7 @@ from ..common.goal import GOAL_ERROR_DIM
@@ -573,7 +573,7 @@ index 3914313..bab8be4 100644
          return self._obs(), {
              "success": False,
 diff --git a/tests/envs/common/test_config.py b/tests/envs/common/test_config.py
-index ab81d76..88a6bc3 100644
+index ab81d76..10192b1 100644
 --- a/tests/envs/common/test_config.py
 +++ b/tests/envs/common/test_config.py
 @@ -57,6 +57,28 @@ def test_reward_shaping_rejects_a_nonpositive_scale():
@@ -606,7 +606,7 @@ index ab81d76..88a6bc3 100644
      assert RewardShapingConfig(rotation_gate_far=0.0).rotation_gate_far == 0.0
      assert RewardShapingConfig(rotation_gate_far=1.0).rotation_gate_far == 1.0
 diff --git a/tests/envs/common/test_reward.py b/tests/envs/common/test_reward.py
-index c53d5f1..901d42e 100644
+index c53d5f1..06f4031 100644
 --- a/tests/envs/common/test_reward.py
 +++ b/tests/envs/common/test_reward.py
 @@ -8,7 +8,7 @@ from owm_envs.envs.common.config import (
@@ -942,7 +942,7 @@ index c53d5f1..901d42e 100644
 +    with pytest.raises(ValueError, match="prev_state"):
 +        docking_reward(state_at((0.0, 0.0, 60.0)), ZERO_ACTION, NO_EVENTS, cfg)
 diff --git a/tests/envs/iss/test_env_port_goals.py b/tests/envs/iss/test_env_port_goals.py
-index 7b0fe38..a1d7f35 100644
+index 7b0fe38..af9e31b 100644
 --- a/tests/envs/iss/test_env_port_goals.py
 +++ b/tests/envs/iss/test_env_port_goals.py
 @@ -21,6 +21,7 @@ import numpy as np

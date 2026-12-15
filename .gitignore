@@ -4,4 +4,4 @@ __pycache__/
 *.py[cod]
 
 # Rendered run videos are large; keep the adjacent JSON diagnostics.
-*.mp4
+#*.mp4

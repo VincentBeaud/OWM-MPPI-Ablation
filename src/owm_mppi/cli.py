@@ -64,6 +64,31 @@ def build_parser(project_root: Path) -> argparse.ArgumentParser:
         help="override the run profile's environment and planner seed",
     )
     parser.add_argument(
+        "--rollout-model",
+        choices=("simulator", "owm"),
+        default=None,
+        help="MPPI rollout backend (default: the value in the run profile)",
+    )
+    parser.add_argument(
+        "--model-repo",
+        default=None,
+        help="Hugging Face model repo or local quickdraw model directory",
+    )
+    parser.add_argument(
+        "--model-revision",
+        default=None,
+        help="Hugging Face revision (default: the pinned cooperative checkpoint)",
+    )
+    parser.add_argument(
+        "--simulation-steps-per-action",
+        type=int,
+        default=None,
+        help=(
+            "simulator steps per MPPI action; defaults to the OWM checkpoint "
+            "subsample (5) or one step for direct dynamics"
+        ),
+    )
+    parser.add_argument(
         "--steps",
         type=int,
         default=None,
@@ -432,6 +457,10 @@ def apply_cli_overrides(
     """Merge explicit CLI options into the validated TOML profile."""
     profile_values = profile.model_dump()
     for name in (
+        "rollout_model",
+        "model_repo",
+        "model_revision",
+        "simulation_steps_per_action",
         "seed",
         "steps",
         "horizon",

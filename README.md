@@ -269,14 +269,65 @@ use the initial-state or checkpoint CLI features.
 
 ## Replacing simulator rollouts with an OWM model
 
-`DirectMPPI` accepts a `RolloutModel` with a JAX-traceable `step(state, action,
-goal_pose)` method. It returns the next canonical 13-value docking state and
-the shared `Events` (collision, docked, escaped). `run_experiment` accepts an
-optional `rollout_model`; without one it uses the simulator dynamics. An OWM
-adapter can predict the next state and use the shared event checker so reward,
-termination, and docking gates stay unchanged. The OWM model itself is not
-included or loaded here; its adapter still needs to be written against the
-actual model API/checkpoint, and its inference speed has not been benchmarked.
+MPPI can score candidate action sequences with either the default direct
+simulator dynamics or the published cooperative OWM checkpoint. The simulator
+remains the live execution environment in both modes; only MPPI's candidate
+rollouts switch to learned predictions. Learned state predictions use the same
+docking reward and shared collision, docking, and escape checks as direct
+rollouts.
+
+Install the Quickdraw model implementation into the Python environment used
+for this repository, pinned to the checkpoint's supported source revision:
+
+```bash
+uv pip install --python ../outofthisworldmodel-envs/.venv/bin/python \
+  git+https://github.com/isaac-ward/quickdraw.git@67c4158c14fbc3db79dd39ff899c3d46c0cc4a45
+```
+
+The model weights and normalization statistics are not copied into this
+repository. Quickdraw downloads them from Hugging Face on first use (about
+182 MB) and caches them locally. The default model ID and immutable model
+revision are already set; override either if needed:
+
+```bash
+XLA_PYTHON_CLIENT_PREALLOCATE=false \
+uv run --project ../outofthisworldmodel-envs python scripts/02_mppi.py \
+  --run-config experiments/direct-mppi-freeze-2026-12-13/config/run.toml \
+  --rollout-model owm \
+  --seed 0 \
+  --steps 200 \
+  --target-port harmony_forward_pma2 \
+  --gpu-index 0 \
+  --experiment-name owm-smoke \
+  --render experiments/direct-mppi-freeze-2026-12-13/results/owm-smoke.mp4
+```
+
+The cooperative checkpoint has eight context frames and was trained with
+`data.subsample = 5`. At the current 20 Hz simulator rate, OWM therefore
+advances once per five simulator steps; the runner holds each selected action
+for those five steps, sums the held action to match the checkpoint's training
+aggregation, and renders the Dragon first-person camera to refresh its context.
+The OWM cadence cannot be overridden independently of the checkpoint.
+`--steps` still counts simulator steps, while the MPPI horizon, chunk,
+and noise-hold settings count model steps. A video is optional, but the
+renderer and its Git LFS assets are required in model mode.
+
+For a cadence-matched direct-dynamics comparison, run the same profile with
+`--simulation-steps-per-action 5` (and without `--rollout-model owm`). Direct
+rollouts then integrate five simulator transitions per candidate action and
+the runner executes at the same cadence. The OWM rollout scores the predicted
+endpoint, scales continuous per-step reward terms by five, and counts terminal
+events once because intermediate learned states are not decoded.
+
+Every model run records its model ID, pinned revision, rollout backend, and
+action cadence in the JSON sidecar. The published checkpoint was trained on
+`iss-numerical`, whereas this experiment's live environment is the simpler
+`ISS-Docking-v1` free-flyer. Keeping that execution environment fixed is useful
+for this model-rollout ablation, but it is a dynamics-distribution mismatch;
+interpret results as a transfer test, not as a same-plant comparison or an
+exact reproduction of the paper's world-model planner. The checkpoint uses
+both proprioception and camera imagery, so this adapter is specific to the
+multimodal published checkpoint rather than a generic arbitrary-model loader.
 
 The current profile is for tuning, not the paper evaluation. Do not launch the
 400-rollout study until the evaluation runner records each episode without

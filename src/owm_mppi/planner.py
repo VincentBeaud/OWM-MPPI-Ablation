@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from owm_envs.envs.iss.config import ISSConfig
-from owm_envs.envs.common.events import Events
+from owm_envs.envs.common.events import EventChecker, Events
 from owm_envs.envs.common.reward import (
     DockingRewardTerms,
     docking_speed_cap_m_s,
@@ -35,6 +35,17 @@ class RolloutModel(Protocol):
         action: jax.Array,
         goal_pose: jax.Array,
     ) -> tuple[jax.Array, Events]: ...
+
+
+class BatchedRolloutModel(Protocol):
+    """Non-JAX model that predicts complete candidate trajectories in batches."""
+
+    def rollout_candidates(
+        self,
+        state: np.ndarray,
+        action_sequences: np.ndarray,
+        goal_pose: np.ndarray,
+    ) -> np.ndarray: ...
 
 
 @dataclass(frozen=True)
@@ -137,7 +148,7 @@ class DirectMPPI:
 
     def __init__(
         self,
-        rollout_model: RolloutModel,
+        rollout_model: RolloutModel | BatchedRolloutModel,
         cfg: ISSConfig,
         action_low: np.ndarray,
         action_high: np.ndarray,
@@ -152,6 +163,7 @@ class DirectMPPI:
         noise_close_in_min_scale: float = 0.1,
         stagnation_escape_distance_m: float = 1.0,
         stagnation_escape_weight: float = 3.0,
+        simulation_steps_per_action: int = 1,
     ):
         """Create a planner.
 
@@ -167,6 +179,8 @@ class DirectMPPI:
             raise ValueError("temperature must be finite and positive")
         if noise_hold_steps < 1:
             raise ValueError("noise_hold_steps must be at least 1")
+        if simulation_steps_per_action < 1:
+            raise ValueError("simulation_steps_per_action must be at least 1")
         if not np.isfinite(noise_distance_scale_m) or noise_distance_scale_m <= 0:
             raise ValueError("noise_distance_scale_m must be finite and positive")
         if not np.isfinite(noise_min_scale) or not 0 < noise_min_scale <= 1:
@@ -206,7 +220,9 @@ class DirectMPPI:
         self.horizon = horizon
         self.num_samples = num_samples
         self.temperature = float(temperature)
+        self.rollout_model = rollout_model
         self.cfg = cfg
+        self.simulation_steps_per_action = simulation_steps_per_action
         self.noise_hold_steps = noise_hold_steps
         self.noise_distance_scale_m = float(noise_distance_scale_m)
         self.noise_min_scale = float(noise_min_scale)
@@ -222,6 +238,101 @@ class DirectMPPI:
         # candidates together so the simulator can batch their rollouts.
         def score_sequence(initial_state, actions, goal_pose, speed_cap_scale):
             def advance(carry, action):
+                def repeat_step(carry, _):
+                    (
+                        state,
+                        total_return,
+                        done,
+                        total_terms,
+                        escape_safe,
+                        collision_seen,
+                    ) = carry
+                    next_state, events = rollout_model.step(
+                        state, action, goal_pose
+                    )
+                    reward_terms = docking_reward_terms(
+                        next_state,
+                        action,
+                        events,
+                        cfg,
+                        goal_pose,
+                        state,
+                        speed_cap_scale=speed_cap_scale,
+                    )
+                    reward = reward_terms.total()
+                    term_values = jnp.asarray(
+                        jnp.stack(reward_terms), dtype=jnp.float32
+                    )
+                    terminated = (
+                        (events.collision & cfg.collision_terminates)
+                        | events.docked
+                        | events.escaped
+                    )
+                    escape_safe = (
+                        escape_safe
+                        & ~events.collision
+                        & ~events.docked
+                        & ~events.escaped
+                    )
+                    collision_seen = collision_seen | (~done & events.collision)
+                    total_return = total_return + jnp.where(
+                        done, 0.0, reward
+                    )
+                    total_terms = total_terms + jnp.where(
+                        done, jnp.zeros_like(term_values), term_values
+                    )
+                    state = jnp.where(done, state, next_state)
+                    return (
+                        state,
+                        total_return,
+                        done | terminated,
+                        total_terms,
+                        escape_safe,
+                        collision_seen,
+                    ), None
+
+                return jax.lax.scan(
+                    repeat_step,
+                    carry,
+                    xs=None,
+                    length=simulation_steps_per_action,
+                )
+
+            initial = (
+                initial_state.astype(jnp.float32),
+                jnp.float32(0.0),
+                jnp.bool_(False),
+                jnp.zeros((len(DockingRewardTerms._fields),), dtype=jnp.float32),
+                jnp.bool_(True),
+                jnp.bool_(False),
+            )
+            (
+                final_state,
+                total_return,
+                _,
+                total_terms,
+                escape_safe,
+                collision_seen,
+            ), _ = jax.lax.scan(advance, initial, actions)
+            return (
+                total_return,
+                total_terms,
+                final_state,
+                escape_safe,
+                collision_seen,
+            )
+
+        self._score_candidates = jax.jit(
+            jax.vmap(score_sequence, in_axes=(None, 0, None, None))
+        )
+
+        event_checker = EventChecker(cfg)
+        model_step_repeat = simulation_steps_per_action
+
+        def score_model_sequence(
+            initial_state, actions, predicted_states, goal_pose, speed_cap_scale
+        ):
+            def advance(carry, inputs):
                 (
                     state,
                     total_return,
@@ -230,9 +341,8 @@ class DirectMPPI:
                     escape_safe,
                     collision_seen,
                 ) = carry
-                next_state, events = rollout_model.step(
-                    state, action, goal_pose
-                )
+                action, next_state = inputs
+                events = event_checker.events(state, next_state, goal_pose)
                 reward_terms = docking_reward_terms(
                     next_state,
                     action,
@@ -242,10 +352,12 @@ class DirectMPPI:
                     state,
                     speed_cap_scale=speed_cap_scale,
                 )
-                reward = reward_terms.total()
                 term_values = jnp.asarray(
                     jnp.stack(reward_terms), dtype=jnp.float32
                 )
+                if model_step_repeat > 1:
+                    term_values = term_values.at[:10].multiply(model_step_repeat)
+                reward = jnp.sum(term_values)
                 terminated = (
                     (events.collision & cfg.collision_terminates)
                     | events.docked
@@ -258,8 +370,6 @@ class DirectMPPI:
                     & ~events.escaped
                 )
                 collision_seen = collision_seen | (~done & events.collision)
-                # R_k is an undiscounted reward sum. Count the terminal
-                # transition, then mask all later steps in this candidate.
                 total_return = total_return + jnp.where(done, 0.0, reward)
                 total_terms = total_terms + jnp.where(
                     done, jnp.zeros_like(term_values), term_values
@@ -289,7 +399,7 @@ class DirectMPPI:
                 total_terms,
                 escape_safe,
                 collision_seen,
-            ), _ = jax.lax.scan(advance, initial, actions)
+            ), _ = jax.lax.scan(advance, initial, (actions, predicted_states))
             return (
                 total_return,
                 total_terms,
@@ -298,8 +408,8 @@ class DirectMPPI:
                 collision_seen,
             )
 
-        self._score_candidates = jax.jit(
-            jax.vmap(score_sequence, in_axes=(None, 0, None, None))
+        self._score_model_candidates = jax.jit(
+            jax.vmap(score_model_sequence, in_axes=(None, 0, 0, None, None))
         )
 
     def plan(
@@ -383,12 +493,43 @@ class DirectMPPI:
                 self._low,
                 self._high,
             )
-            scores = self._score_candidates(
-                jnp.asarray(state),
-                sampled_actions,
-                jnp.asarray(goal_pose),
-                distance_noise_scale,
-            )
+            if hasattr(self.rollout_model, "rollout_candidates"):
+                predicted_states = np.asarray(
+                    self.rollout_model.rollout_candidates(
+                        state,
+                        np.asarray(sampled_actions, dtype=np.float32),
+                        goal_pose,
+                    ),
+                    dtype=np.float32,
+                )
+                expected_states_shape = (
+                    sampled_actions.shape[0],
+                    self.horizon,
+                    13,
+                )
+                if predicted_states.shape != expected_states_shape:
+                    raise ValueError(
+                        "batched rollout model returned states with shape "
+                        f"{predicted_states.shape}; expected {expected_states_shape}"
+                    )
+                if not np.all(np.isfinite(predicted_states)):
+                    raise ValueError(
+                        "batched rollout model returned non-finite states"
+                    )
+                scores = self._score_model_candidates(
+                    jnp.asarray(state),
+                    sampled_actions,
+                    jnp.asarray(predicted_states),
+                    jnp.asarray(goal_pose),
+                    distance_noise_scale,
+                )
+            else:
+                scores = self._score_candidates(
+                    jnp.asarray(state),
+                    sampled_actions,
+                    jnp.asarray(goal_pose),
+                    distance_noise_scale,
+                )
             return sampled_actions, scores
 
         candidates, scores = sample_and_score(key, noise_scale)
