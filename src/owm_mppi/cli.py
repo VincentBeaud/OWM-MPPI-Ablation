@@ -27,6 +27,8 @@ class RunSettings:
     env_device: str
     checkpoint_path: Path | None = None
     checkpoint_step: int | None = None
+    json_path: Path | None = None
+    video_fps: int | None = None
 
 
 @dataclass(frozen=True)
@@ -48,13 +50,13 @@ def build_parser(project_root: Path) -> argparse.ArgumentParser:
         default=(
             project_root
             / "experiments"
-            / "parameter-tuning-1"
+            / "oracle-multiport-sweep"
             / "config"
             / "run.toml"
         ),
         help=(
             "MPPI run TOML profile "
-            "(default: experiments/parameter-tuning-1/config/run.toml)"
+            "(default: experiments/oracle-multiport-sweep/config/run.toml)"
         ),
     )
     parser.add_argument(
@@ -277,6 +279,18 @@ def build_parser(project_root: Path) -> argparse.ArgumentParser:
             "optionally provide an output path)"
         ),
     )
+    parser.add_argument(
+        "--json-output",
+        type=Path,
+        metavar="LOG",
+        help="save a JSON log without recording video; cannot be combined with --render",
+    )
+    parser.add_argument(
+        "--video-fps",
+        type=int,
+        default=None,
+        help="record simulator video at this frame rate (requires --render)",
+    )
     return parser
 
 
@@ -347,6 +361,16 @@ def load_run_settings(
         parser,
         default_output_dir=default_output_dir,
     )
+    if args.json_output is not None and render_path is not None:
+        parser.error("--json-output cannot be combined with --render")
+    if args.video_fps is not None and (args.video_fps < 1 or render_path is None):
+        parser.error("--video-fps must be positive and requires --render")
+    json_path = None if args.json_output is None else args.json_output.expanduser()
+    if json_path is not None:
+        if json_path.suffix.lower() != ".json":
+            parser.error("--json-output must have a .json extension")
+        if json_path.exists():
+            parser.error(f"experiment output already exists: {json_path}")
     return RunSettings(
         profile=profile,
         run_config_path=run_config_path,
@@ -356,6 +380,8 @@ def load_run_settings(
         env_device=args.env_device,
         checkpoint_path=checkpoint_path,
         checkpoint_step=checkpoint_step,
+        json_path=json_path,
+        video_fps=args.video_fps,
     )
 
 

@@ -89,6 +89,7 @@ class MPPIExperimentConfig(BaseModel):
     model_repo: str = "sislaboratory/owm-wm-coop"
     model_revision: str | None = "3ef1bd3ca30496deb6a91db15b13dbc1f1f349f7"
     simulation_steps_per_action: int | None = Field(default=None, ge=1)
+    rollout_scoring: Literal["standard", "matched_endpoint"] = "standard"
     seed: int = 0
     steps: int = Field(default=7200, ge=1)
     horizon: int = Field(default=64, ge=1)

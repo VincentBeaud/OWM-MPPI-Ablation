@@ -1,0 +1,35 @@
+\begin{thebibliography}{1}
+
+\bibitem{owm}
+Duncan Eddy, Isaac~R. Ward, Grace~Ra Kim, and Mykel~J. Kochenderfer.
+\newblock {GPU}-accelerated astrodynamics world models for spacecraft rendezvous and proximity operations, 2026.
+\newblock arXiv:2609.03067.
+
+\bibitem{honda2025}
+Kohei Honda et~al.
+\newblock {MPPI} as probabilistic inference: Tutorial and survey, 2025.
+\newblock arXiv:2511.08019. TODO: verify full author list.
+
+\bibitem{ppo}
+John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov.
+\newblock Proximal policy optimization algorithms, 2017.
+\newblock arXiv:1707.06347.
+
+\bibitem{owmdata}
+{sislaboratory}.
+\newblock {OWM} cooperative {ISS} numerical training dataset.
+\newblock \url{https://huggingface.co/datasets/sislaboratory/owm-iss-numerical-v1-coop-goal-dt50ms-500k}.
+\newblock Accessed December 2026.
+
+\bibitem{owmcheckpoint}
+{sislaboratory}.
+\newblock {OWM} cooperative world model: Resolved training configuration.
+\newblock \url{https://huggingface.co/sislaboratory/owm-wm-coop/blob/3ef1bd3ca30496deb6a91db15b13dbc1f1f349f7/config.resolved.yaml}.
+\newblock Model revision 3ef1bd3, accessed December 2026.
+
+\bibitem{williams2017}
+Grady Williams, Nolan Wagener, Brian Goldfain, Paul Drews, James~M. Rehg, Byron Boots, and Evangelos~A. Theodorou.
+\newblock Information theoretic {MPC} for model-based reinforcement learning.
+\newblock In {\em IEEE International Conference on Robotics and Automation (ICRA)}, pages 1714--1721, 2017.
+
+\end{thebibliography}

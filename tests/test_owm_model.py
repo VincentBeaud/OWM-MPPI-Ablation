@@ -9,6 +9,9 @@ except ImportError:
     torch = None
 
 import jax
+import jax.numpy as jnp
+from owm_envs.envs.common.config import RewardWeights
+from owm_envs.envs.common.events import Events
 from owm_envs.envs.iss.config import ISSConfig
 
 from owm_mppi.owm_model import OWMModelRollout
@@ -165,4 +168,49 @@ def test_owm_action_cadence_must_match_checkpoint_subsample():
 
     with pytest.raises(ValueError, match="must match the checkpoint subsample"):
         create_planner(env, settings, np.zeros(6), rollout_model=model)
+
+
+def test_matched_endpoint_scoring_matches_identical_batched_predictions():
+    class StepModel:
+        def step(self, state, _action, _goal):
+            return state.at[0].add(-0.015625), Events(
+                collision=jnp.asarray(False),
+                docked=jnp.asarray(False),
+                escaped=jnp.asarray(False),
+            )
+
+    class BatchedModel:
+        def rollout_candidates(self, state, actions, _goal):
+            states = np.broadcast_to(
+                state, (actions.shape[0], actions.shape[1], 13)
+            ).copy()
+            states[:, :, 0] -= 0.078125 * np.arange(1, actions.shape[1] + 1)
+            return states
+
+    kwargs = dict(
+        cfg=ISSConfig(reward_weights=RewardWeights(progress=-100.0)),
+        action_low=np.full(6, -1.0, dtype=np.float32),
+        action_high=np.full(6, 1.0, dtype=np.float32),
+        horizon=2,
+        num_samples=2,
+        action_std=np.zeros(6, dtype=np.float32),
+        simulation_steps_per_action=5,
+    )
+    direct = DirectMPPI(StepModel(), rollout_scoring="matched_endpoint", **kwargs)
+    batched = DirectMPPI(BatchedModel(), rollout_scoring="matched_endpoint", **kwargs)
+    per_step = DirectMPPI(StepModel(), **kwargs)
+    state = np.array([100, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    goal = np.array([0, 0, 0, 1, 0, 0, 0], dtype=np.float32)
+    actions = np.zeros((2, 6), dtype=np.float32)
+    key = jax.random.PRNGKey(0)
+
+    oracle_result = direct.plan(state, goal, actions, key)
+    model_result = batched.plan(state, goal, actions, key)
+    per_step_result = per_step.plan(state, goal, actions, key)
+
+    np.testing.assert_allclose(oracle_result.returns, model_result.returns, rtol=1e-5)
+    assert model_result.best_candidate_terms["progress"] > 0
+    assert model_result.best_candidate_terms["progress"] == pytest.approx(
+        per_step_result.best_candidate_terms["progress"], rel=1e-4, abs=1e-5
+    )
 

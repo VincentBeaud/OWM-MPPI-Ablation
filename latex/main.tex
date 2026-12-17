@@ -1,0 +1,365 @@
+% ============================================================================
+% Skeleton: oracle-model MPPI on the OWM ISS-docking benchmark (COMP765)
+% Compile: pdflatex -> bibtex -> pdflatex x2 (Overleaf does this automatically)
+% If the course gives a template, paste the sections below into it.
+% Red [REMEMBER] notes and blue [TODO] notes show only while \drafttrue.
+% Set \draftfalse before submission and check the page count again.
+% ============================================================================
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{times,amsmath,amssymb,booktabs,graphicx,xcolor,url,array}
+\usepackage[colorlinks=true,allcolors=blue!50!black]{hyperref}
+
+\title{Oracle-Model versus OWM\\A study of short-horizon MPPI for spacecraft docking}
+\author{Vincent Beaudoin \\ COMP765 Final Project, Fall 2026}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+% ----------------------------------------------------------------------------
+\begin{abstract}
+Eddy et al.~\cite{owm} introduce \textit{Out-of-this-world-model} (OWM), a transformer-based world model for orbital operations using Model Predictive Path Integral Control (MPPI)~\cite{honda2025} to plan docking trajectories.
+They also introduce an ISS docking simulation environment for astrodynamics. We explore the impact of the OWM world model against an oracle
+world model consisting of their simulation environment, using a short horizon.
+
+We tune an MPPI planer using a horizon of 3.2\,s and find that the oracle world model achieves 85\% docking success on the ISS, all eight ports combined.
+We match and benchmark two adapted versions of this planner, one using the oracle model and the another using OWM. We find that OWM significantly degrades docking success and
+collides more with the ISS.
+
+\end{abstract}
+
+% ----------------------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+Rendezvous and orbital operations are high-stakes, risky procedures which allow little possibility for failures. Eddy et al.~\cite{owm} explore, among other constributions, the use of a learned, transformer-based world model
+paired with model predictive path integral control (MPPI)~\cite{williams2017} to allow autonomous docking to the ISS. They compare the performance of their architecture against a model-free reinforcement learning baseline,
+proximal policy optimization (PPO)~\cite{ppo}.
+
+While the learned model, named \textit{Out-of-this-world-model} (OWM), obtained modest results, this is an important first step into exploring the use of world models in the context of orbital operations. Eddy et al. mention that promising avenues for future work include more careful
+tuning of the MPPI cost. We ask the following question: Between the cost tuning or the learned world model, which has most impact on the docking performance of their architecture?
+
+In this work, we use the provided astrodynamics simulation framework \cite{owm} and implement a direct MPPI planner using the simulator as an oracle model, which we compare to an equivalent planner which uses the published OWM learned model \cite{owmcheckpoint}.
+We make 2 main contributions: (i) A short-horizon, oracle-model MPPI design and benchmark (ii) a paired comparison between the oracle model and OWM.
+
+% ----------------------------------------------------------------------------
+\section{Background and Setup}
+\label{sec:background}
+\paragraph{Environment.}
+Eddy et al.~\cite{owm} provide a JAX-based ISS docking environment with eight target ports.
+Their experiments use a high-fidelity numerical simulator with orbital dynamics and perturbations.
+We instead use \texttt{ISS-Docking-v1}, a simpler free-flyer (no orbital dynamics) simulator.
+Its 13-dimensional state contains ISS-relative position and velocity, attitude, and angular velocity.
+It takes a six-dimensional force/torque action. The simulator operates at 20\,Hz, equivalent to steps of 0.05\,s.
+Docking requires position, speed, attitude and body-rate conditions to be satisfied simultaneously.
+
+\paragraph{OWM.}
+OWM is a transformer-based world model trained on human-operated trajectories in the higher-fidelity simulator~\cite{owm}.
+It encodes state observations and camera images into a latent representation and predicts future observations as well as an image.
+Its training data covers five of the eight ports, while the remaining three are held out for evaluation.
+
+\paragraph{MPPI.}
+Model predictive path integral control (MPPI) samples candidate action sequences by adding Gaussian noise to a nominal sequence. It predicts their outcomes with a world model and returns their respective score~\cite{williams2017,owm}.
+The output action sequence is a weighted average of all the candidates:
+\begin{equation}
+\mathbf a^\star = \sum_{k=1}^{K} w_k\mathbf a_k,\qquad
+w_k = \frac{\exp(R_k/\lambda)}{\sum_j \exp(R_j/\lambda)},
+\end{equation}
+where $R_k$ is the return of candidate $\mathbf a_k$ and $\lambda$ affects how much higher-valued candidates are favored.
+The planner executes only a subset (a chunk) of the final sequence. It then replans from a new set of observations.
+Eddy et al.~\cite{owm} use 128 candidates, a 64-step horizon, $\lambda=0.3$ and 8-step action chunks.
+
+\paragraph{Reference results.}
+Table~\ref{tab:paper} lists the numbers reported by \cite{owm} that we compare against.
+
+\begin{table}[t]
+\centering\small
+\caption{Reported by \cite{owm} (cooperative sensor noise, 50 rollouts per port). Collisions void any previously passed metrics.}
+\label{tab:paper}
+\begin{tabular}{lcc}
+\toprule
+Metric & OWM+MPPI & PPO \\
+\midrule
+Position-only @1\,m, train ports & 61\% & 36\% \\
+Position-only @1\,m, held-out & 40\% & 17\% \\
+All ports (position-only @1\,m) & 53\% & 29\% \\
+Full contact @1\,m, train & 13\% & 36\% \\
+Full contact @0.1\,m, train & 3\% & 11\% \\
+Collision rate, train / held-out & 39\% / 60\% & 35\% / 36\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ----------------------------------------------------------------------------
+\section{Method and Development Log}
+\label{sec:method}
+\subsection{Development challenges}
+\label{sec:development-challenges}
+To minimize complexity early, we tuned our planner to achieve good results using the oracle-model first, and then moved on to integrate OWM as a learned model to replace the oracle.
+However, the later OWM integration introduced a timing mismatch: the published model checkpoint subsamples its 20\,Hz training data by five \cite{owmcheckpoint,owmdata}, meaning that model steps span 0.25\,s.
+As such, 64 steps using OWM span 16\,s, whereas the simulator's 64 steps span 3.2\,s. Eddy et al.~\cite{owm} do not specify this detail, which has misled us into working with a extremely myopic 3.2\,s horizon.
+While this horizon negatively impacted the scientific value of our model comparison, it brought an interesting cost tuning challenge which holds some value of its own.
+
+Due to time and compute constraints, we used this planner regardless, with only 13 model steps subsampled five-fold, giving a 3.25\,s horizon for both the oracle-model and OWM. The simulator allows subsampling through the \texttt{simulation\_steps\_per\_action} parameter.
+\subsection{Oracle-model MPPI}
+We used \texttt{ISS-Docking-v1}~\cite{owm}, a simulator which shares the docking task, collision geometry and spacecraft controls with the higher-fidelity simulator, but omits orbital dynamics and perturbations.
+We provided the planner with the 13-dimensional state observation $\mathbf{x}=[\mathbf p,\mathbf v,\mathbf q,\boldsymbol\omega]$ at each step, free of noise.
+
+We matched the reported MPPI high-level parameters in \cite{owm} as closely as possible: 128 candidate trajectories, 64-step horizon, temperature $\lambda=0.3$ and action chunks of 8 steps.
+At 20\,Hz, these parameters are equivalent to a horizon of 3.2 seconds and an action chunk of 0.4 seconds.
+The initial nominal action sequence was not reported in \cite{owm}. We thus assumed a zero vector.
+
+Deviating from \cite{owm}, we chose to hold the MPPI Gaussian noise constant for 8 steps, in order to produce more stable and deliberate trajectories.
+This is what is referred to as 8-step correlated noise. Additionally, the Gaussian noise standard deviation is scaled by a range-based scale $s_0$, reducing noise near the port to allow finer movements.
+$s_0$ decreases linearly from $1$ at 20\,m to $0.1$ at 2\,m and remains constant outside this range.
+Predicted collisions can trigger additional, full-scale samples which ignore $s_0$.
+
+After compensating for the surprise five-fold temporal subsampling described in \ref{sec:development-challenges}, we obtained the approximately equivalent parameters: 13-step horizon (3.25\,s), action chunk of 2 steps (0.5\,s) and noise hold of 2 steps (0.5\,s)
+We used these parameters only in the second experiment which compares the oracle against OWM.
+
+\subsection{Planner cost}
+The MPPI cost used with OWM was not reported in \cite{owm}, which renders their result impossible to reproduce. We decided to use the reported PPO baseline cost, as a starting cost to build upon.
+
+The original PPO per-step reward is
+\begin{equation}
+\label{eq:ppo-reward}
+\begin{aligned}
+r_t^{\mathrm{PPO}}={}&
+w_{\mathrm{pos}}H_{\mathrm{pos}}(d_t)
++w_{\mathrm{vel}}H_{\mathrm{vel}}(v_t)\\
+&+g(d_t)\bigl[w_{\mathrm{att}}H_{\mathrm{att}}(\theta_t)
++w_{\mathrm{rate}}H_{\mathrm{rate}}(\omega_t)\bigr]\\
+&+w_{\mathrm{prog}}\frac{d_t-d_{t-1}}{\sigma_{\mathrm{pos}}}\\
+&+e^{-d_t/\sigma_{\mathrm{prox}}}
+  \bigl(w_{\mathrm{prox}}+
+  w_{\mathrm{align}}e^{-\theta_t/\sigma_{\mathrm{align}}}\bigr)\\
+&+w_{\mathrm{eff}}U_t
++w_{\mathrm{col}}I_{\mathrm{col},t}
++w_{\mathrm{dock}}I_{\mathrm{dock},t}
++w_{\mathrm{esc}}I_{\mathrm{esc},t}.
+\end{aligned}
+\end{equation}
+A full description of this equation is given in \cite{owm}, below equation (12).
+
+Our per-step reward keeps the same structure, with changed weights and the added or replaced terms shown in green. Some of the modifications were done quickly in the midst of numerical tuning under time constraints, so they may overlap with existing terms and could potentially be simplified with more elegant functions.
+\begin{equation}
+\label{eq:planner-reward}
+\begin{aligned}
+r_t={}&
+w_{\mathrm{pos}}H_{\mathrm{pos}}(d_t)
++w_{\mathrm{vel}}H_{\mathrm{vel}}(v_t)\\
+&+g(d_t)\bigl[w_{\mathrm{att}}H_{\mathrm{att}}(\theta_t)
++w_{\mathrm{rate}}H_{\mathrm{rate}}(\omega_t)\bigr]\\
+&+{\color{green!50!black}
+  \frac{1}{\sigma_{\mathrm{pos}}}
+  \int_{d_{t-1}}^{d_t}w_{\mathrm{prog}}(x)\,dx}\\
+&+e^{-d_t/\sigma_{\mathrm{prox}}}
+  \bigl(w_{\mathrm{prox}}+
+  w_{\mathrm{align}}e^{-\theta_t/\sigma_{\mathrm{align}}}\bigr)\\
+&+{\color{green!50!black}w_{\mathrm{eff}}(d_t)}U_t\\
+&+{\color{green!50!black}w_{\mathrm{near}}G(d_t)
+  \bigl[H_{\mathrm{near}}(d_t)-H_{\mathrm{near}}(3)\bigr]}\\
+&+{\color{green!50!black}w_{\mathrm{cap}}
+  H_{\mathrm{cap}}\bigl([v_t-v_{\mathrm{cap}}(d_t;s_0)]_+\bigr)}\\
+&+w_{\mathrm{col}}I_{\mathrm{col},t}
++w_{\mathrm{dock}}I_{\mathrm{dock},t}
++w_{\mathrm{esc}}I_{\mathrm{esc},t}.
+\end{aligned}
+\end{equation}
+
+\paragraph{Progress.}
+The progress weight $w_{\mathrm{prog}}(x)$ is smoothly ramped from $-400$ at 50\,m to $-100$ at 10\,m. It remains constant outside this range.
+Progress weight was brought up substantially relative to PPO. At a short horizon of 3.2\,s, immediate penalties such as effort may not seem worth
+spending for later rewards such as progress which integrates thrust over time. For example, it may take 10 seconds of thrust to reach a profitable progress reward. A high progress weight ensures
+it becomes profitable within 3.2\,s.
+
+\paragraph{Effort.}
+The effort weight $w_{\mathrm{eff}}(d)$ is smoothly ramped from $-0.01$ at 50\,m to $0$ at 10\,m. It remains constant outside this range.
+At a short horizon, the effort cost appears to be less important than the newly added speed cap or the distance-scale $s_0$, which bound even more the efforts of the craft.
+
+\paragraph{Near-position reward.}
+The near-position gate $G(d)$ is smoothly ramped from $0$ at 3\,m to $1$ at 2\,m. It remains constant outside this range.
+The weight is $w_{\mathrm{near}}=-0.1$, with $(\delta_{\mathrm{near}},\sigma_{\mathrm{near}})=(0.05,1)$\,m.
+This reward may overlap with the proximity reward.
+
+\paragraph{Speed cap.}
+The speed cap $v_{\mathrm{cap}}(d;s_0)$ is $1$\,m/s beyond 162\,m (twice the approximate station length). At or below 162\,m, it is capped at $0.3$\,m/s. It is then scaled toward a minimum of $0.1$\,m/s by the range-based scale $s_0$.
+The penalty weight is $w_{\mathrm{cap}}=-3$, with $(\delta_{\mathrm{cap}},\sigma_{\mathrm{cap}})=(0.05,1)$\,m/s and $[x]_+=\max(x,0)$. Overspeed increases the sampling noise despite the range-based scale, to allow faster breaking.
+
+This adaptative speed limit is necessary for a myopic horizon of 3.2\,s. A useful analogy is to think of a car with poor visibility. If the driver can only anticipate collisions 3.2\,s ahead,
+a safe speed for the car would be one such that it can break to a stop within 3.2\,s. As such, we established a speed limit which is adapted to the craft's weight, thrust and $s_0$-scaled sampling noise (effective thrust at close range)
+given a horizon of 3.2\,s.
+
+\paragraph{Retuned weights.}
+Relative to PPO, velocity changes from $-0.05$ to $-0.02$, attitude from $-0.2$ to $-0.5$, and collision from $-2$ to $-1000$; other shared fixed weights are unchanged.
+
+Collisions terminate rollouts, unlike the PPO baseline in \cite{owm}, which accumulates negative rewards during soft collisions.
+
+\paragraph{Stagnation bonus.}
+When the craft is more than 5\,m from the port and fails to reduce its range by 0.25\,m over 200 simulator steps, its current position becomes labeled as an escape anchor.
+While active, a trajectory candidate receives a bonus of $3*\min(\|\mathbf p_{\mathrm{final}}-\mathbf p_{\mathrm{anchor}}\|/1\,\mathrm{m},1)$.
+The bonus deactivates when the craft moves 1\,m from the anchor, reduces its port range by 0.25\,m, or reaches 5\,m from the port.
+
+This stagnation bonus is necessary for a myopic horizon of 3.2\,s. It serves to escape local minima where moving towards the port (progress reward) would drive the craft to a collision, but going around that collision would not be worth the progress cost.
+In other words, the craft cannot see far enough ahead to see that going around the obstacle brings it closer to the port. The stagnation bonus aleviates this issue.
+% ----------------------------------------------------------------------------
+\section{Experiments}
+\label{sec:exp}
+\paragraph{Common protocol.}
+Both experiments execute in the free-flyer \texttt{ISS-Docking-v1} simulator at 20\,Hz.
+The craft starts at rest, at a uniformly sampled distance between 100 and 225\,m from the station origin. A random direction is also uniformly sampled.
+Rollouts terminate upon docking, colliding with the station, escaping beyond 750\,m, or reaching the 20 000-step limit (equivalent to 1 000 seconds, or 16 minutes and 20\,s of runtime).
+Docking requires a combination of position error $\leq0.1$\,m, speed $\leq0.5$\,m/s, attitude error $\leq5^\circ$ and body rate $\leq0.008727$\,rad/s simultaneously.
+The MPPI configuration between the two experiments only differs in the temporal subsampling described in \ref{sec:development-challenges}.
+As such they have the same reward configuration, and reuse many of the high-level MPPI parameters:
+128 candidates, temperature $\lambda=0.3$, zero vector initial nominal action sequence.
+The per-axis force and torque noise standard deviations are 800\,N and 1,000\,N\,m before range-based $s_0$ scaling.
+
+\subsection{Oracle multi-port sweep}
+The planner executes at the intended frequency of 20\,Hz. It uses the following parameters: Horizon of 64 steps (3.2\,s), action chunks of 8 steps (0.4\,s), and noise held for 8 steps.
+We ran five seeds (0--4) on each of eight ports, for a total of 40 rollouts. Each seed produces the same initial state, regardless of the port.
+Seed 0 of the port \textit{Harmony Forward} was used for tuning the parameters until success.
+
+\subsection{Oracle--OWM comparison}
+The planner executes at an effective frequency of 5\,Hz, subsampled by the simulator and OWM into 20\,Hz.
+It uses the following parameters: Horizon of 13 steps (3.25), action chunks of 2 steps (0.5\,s), and noise held for 2 steps.
+For both models, we ran 16 seeds (10--25) across the same eight ports, for a total of 32 rollouts.
+For each pair, the oracle and OWM execute from identical initial conditions.
+OWM uses checkpoint revision \texttt{3ef1bd3} \cite{owmcheckpoint}, which was trained on the higher-fidelity \texttt{iss-numerical} environment.
+
+\paragraph{Metrics and statistics.}
+We recorded docking, collision, escape and timeout outcomes. Following a similar approach to the paper, we also evaluate position and individually passing gates at the closest logged state, unless the run collided.
+We calculate 95\% Wilson intervals for each model, and use an exact two-sided McNemar test for the oracle-OWM comparison.
+It should be noted that the small sample size and prior tuning on one of the ports strongly limit the interpretation of these tests.
+
+% ----------------------------------------------------------------------------
+\section{Results}
+\label{sec:results}
+\paragraph{Docking outcomes.}
+Table~\ref{tab:ports} reports the proportion of seeds which docked, for each port. Table~\ref{tab:outcomes} summarizes results and reports closest-approach metrics denoting partial success.
+The sweep docked 34 times out of 40 rollouts (85.0\%). The Wilson 95\% interval was 70.9--92.9\%.
+In the comparison experiment, the oracle docked 12 times out of 16 rollouts (75.0\%). The Wilson 95\% interval was 50.5--89.8\%. OWM docked 4 times out of 16 (25.0\%) with an interval of 10.2--49.5\%.
+
+Of the 16 matched pairs, four had both models dock, eight had only the oracle dock, zero had only OWM dock, and four had neither models dock.
+The exact two-sided McNemar test gives $p=0.0078$ for the eight discordant pairs.
+
+On ports used in OWM training, docking counts were 22/25 in the sweep and 8/10 versus 2/10 in the matched comparison. On the three held-out ports, they were 12/15 and 4/6 versus 2/6.
+The training versus held-out split only matters for the OWM rollout, which does not appear to be affected. This is likely due to the sample count or the short horizon.
+
+
+\begin{table}[t]
+\centering\small
+\caption{Recorded docks by port. Oracle and OWM use the same planner and the same starts.}
+\label{tab:ports}
+\begin{tabular}{lccc}
+\toprule
+Port & Oracle sweep & Oracle & OWM \\
+\midrule
+Harmony Forward & 5/5 & 1/2 & 1/2 \\
+Harmony Zenith  & 3/5 & 0/2 & 0/2 \\
+Harmony Nadir   & 4/5 & 2/2 & 0/2 \\
+Zvezda Aft      & 4/5 & 2/2 & 1/2 \\
+Poisk Zenith    & 5/5 & 2/2 & 1/2 \\
+Pirs Nadir      & 4/5 & 2/2 & 0/2 \\
+Rassvet Nadir   & 5/5 & 1/2 & 0/2 \\
+Unity Nadir     & 4/5 & 2/2 & 1/2 \\
+\midrule
+Total & 34/40 & 12/16 & 4/16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\newcommand{\tablepct}[1]{\textcolor{black!60}{(#1\%)}}
+\newcommand{\paperresult}[1]{\textcolor{blue!60!black}{#1}}
+\caption{Outcome and closest-logged approach metrics, split by the original OWM training and
+held-out ports (this split does not affect an oracle model). Each cell shows counts and percentages. Column headers give the number of runs.
+The paper column gives OWM+MPPI percentages from Table~\ref{tab:paper}, to be compared against our OWM column.}
+\label{tab:outcomes}
+\begin{tabular}{lcccccccccc}
+\toprule
+& \multicolumn{3}{c}{Sweep} & \multicolumn{3}{c}{Oracle} & \multicolumn{3}{c}{OWM} & \paperresult{Paper} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Metric & All (40) & Train (25) & Held (15) & All (16) & Train (10) & Held (6) & All (16) & Train (10) & Held (6) & \paperresult{A/T/H (\%)} \\
+\midrule
+Dock event & 34 \tablepct{85} & 22 \tablepct{88} & 12 \tablepct{80} & 12 \tablepct{75} & 8 \tablepct{80} & 4 \tablepct{66.7} & 4 \tablepct{25} & 2 \tablepct{20} & 2 \tablepct{33.3} & \paperresult{--} \\
+Timeout & 6 \tablepct{15} & 3 \tablepct{12} & 3 \tablepct{20} & 4 \tablepct{25} & 2 \tablepct{20} & 2 \tablepct{33.3} & 5 \tablepct{31.25} & 3 \tablepct{30} & 2 \tablepct{33.3} & \paperresult{--} \\
+Collision & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 7 \tablepct{43.75} & 5 \tablepct{50} & 2 \tablepct{33.3} & \paperresult{--/39/60} \\
+Escape & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & \paperresult{--} \\
+\midrule
+Position @1\,m & 34 \tablepct{85} & 22 \tablepct{88} & 12 \tablepct{80} & 12 \tablepct{75} & 8 \tablepct{80} & 4 \tablepct{66.7} & 6 \tablepct{37.5} & 4 \tablepct{40} & 2 \tablepct{33.3} & \paperresult{53/61/40} \\
+Position @0.5\,m & 34 \tablepct{85} & 22 \tablepct{88} & 12 \tablepct{80} & 12 \tablepct{75} & 8 \tablepct{80} & 4 \tablepct{66.7} & 6 \tablepct{37.5} & 4 \tablepct{40} & 2 \tablepct{33.3} & \paperresult{--} \\
+Position @0.1\,m & 34 \tablepct{85} & 22 \tablepct{88} & 12 \tablepct{80} & 12 \tablepct{75} & 8 \tablepct{80} & 4 \tablepct{66.7} & 6 \tablepct{37.5} & 4 \tablepct{40} & 2 \tablepct{33.3} & \paperresult{--} \\
+@1\,m + speed gate & 34 \tablepct{85} & 22 \tablepct{88} & 12 \tablepct{80} & 12 \tablepct{75} & 8 \tablepct{80} & 4 \tablepct{66.7} & 6 \tablepct{37.5} & 4 \tablepct{40} & 2 \tablepct{33.3} & \paperresult{--} \\
+@1\,m + attitude gate & 34 \tablepct{85} & 22 \tablepct{88} & 12 \tablepct{80} & 12 \tablepct{75} & 8 \tablepct{80} & 4 \tablepct{66.7} & 2 \tablepct{12.5} & 1 \tablepct{10} & 1 \tablepct{16.7} & \paperresult{--} \\
+@1\,m + body-rate gate & 1 \tablepct{2.5} & 0 \tablepct{0} & 1 \tablepct{6.7} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 2 \tablepct{12.5} & 2 \tablepct{20} & 0 \tablepct{0} & \paperresult{--} \\
+Full gates @1\,m & 1 \tablepct{2.5} & 0 \tablepct{0} & 1 \tablepct{6.7} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & \paperresult{--/13/--} \\
+Full gates @0.1\,m & 1 \tablepct{2.5} & 0 \tablepct{0} & 1 \tablepct{6.7} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & 0 \tablepct{0} & \paperresult{--/3/--} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{Closest logged approach.}
+For the 1\,m, 0.5\,m and 0.1\,m position gates, the sweep passed 34/40, which is equal to the ratio that docked. The oracle and OWM runs obtained 12/16 and 6/16, respectively. This means that
+two runs of OWM passed within 0.1\,m of the port, but did not dock.
+The corresponding full-gate counts at the closest logged state were 1/40, 0/16 and 0/16. This implies that docking often did not happen at the closest approach state,
+but perhaps slightly further away once the craft had reached the correct speed, attitude or body-rate and passed all gates.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{matched_pair_range.pdf}
+\caption{Two example oracle-OWM comparison rollouts: (a) Harmony Nadir, seed 14 and (b) Harmony Forward, seed 10. Dotted lines show docking thresholds: 0.1\,m, 0.5\,m/s, $5^\circ$ and $0.5^\circ$/s. Dots indicate docking and crosses indicate collisions. Distance is logarithmic, while Attitude and body-rate axes are logarithmic except below $0.1^\circ$ and $0.01^\circ$/s respectively, where they are linear.
+We notice that in (a)'s OWM rollout, speed attitude and body-rate behaves erratically from very early on, leading to a collision. We also notice in (b) that OWM can dock faster than the simulator, which took longer to pass the attitude and body-rate gates.}
+\label{fig:pair-range}
+\end{figure*}
+
+% ----------------------------------------------------------------------------
+\section{Discussion and Limitations}
+\label{sec:disc}
+
+
+\paragraph{Interpretation of results.}
+Despite the heavily myopic horizon of 3.2\,s, the oracle-model achieves 85.0\% success in the multi-port sweep. These results suggest that a direct MPPI planner can succeed in spacecraft proximity operations despite a very short horizon, when provided with an oracle world model.
+The tuning of the progress reward, the addition of a speed cap, the use of a range-based scale
+and the stagnation bonus have allowed this performance. The idea is to compensate for the impossibility of predicting long-term future rewards by being more informed and careful with the craft's position, speed and thrust at every moment.
+This involves some context-specific information such as the size of the ISS and an idea of the scales at which the craft operates as it approaches the station. This information may differ in other contexts or targets.
+
+Due to different initial conditions from different seeds, the oracle-model sweep planner results cannot be directly compared with those of the oracle time-subsampled planner used in the OWM comparison.
+
+In the comparison experiment, we notice a large discrepancy in docking performance between the two models. The oracle-model rollouts did not once collide, while OWM rollouts collided 7 out out of 16 times.
+These results suggest that OWM may be a more important bottleneck than the planner's cost, in \cite{owm}'s experiments.
+It is also possible that the speed cap, which was tuned on the oracle-model, may have been too high and did not leave enough room for breaking
+under the future uncertainty of OWM.
+
+We notice that the our OWM results are worse than the paper's own MPPI+OWM results (see Table~\ref{tab:outcomes}). This may be due to the low number of rollouts, or the short horizon.
+
+\paragraph{Limitations.}
+No direct comparison can be done between the oracle-model sweep planner and the oracle-model time-subsampled planner, due to the different seeds used in each experiments.
+Sample count is low, which reduces the validity of the statistical analysis. Furthermore, parameter tuning was done directly on one of the ports and seeds used in the experiments.
+OWM was trained on the higher-fidelity \texttt{iss-numerical} simulator rather than the used \texttt{ISS-Docking-v1}, and may be intended to be used with a longer horizon of 16\,s.
+
+The reward used in our planners was tuned for immediate, good results. As such, it may be simplified further. It also includes some context-specific information such as the length of the ISS.
+Eddy et al.~\cite{owm} do not specify the exact MPPI configuration and cost, so OWM performance cannot be matched directly. This is partly the reason why we implemented the oracle-model planner \emph{before} working on an OWM planner,
+when the opposite should ideally be done instead.
+
+\paragraph{Future work.}
+This work is a shallow exploration of the independent roles of the MPPI cost and the world model on docking performance.
+Future work may involve proper ablation of the world model, which would be obtained by matching \cite{owm}'s results with
+OWM \emph{first}, before using the planner with an oracle model. More rollouts should be used in the statistical analysis.
+
+It may prove useful to explore longer, multi-scale horizons, or uncertainty aware planning to improve performance on learned world models.
+
+Lastly, our results suggest that a more accurate world model may drastically improve performance. Developping a more elaborate world-model which makes predictions closer to the oracle is a promising avenue.
+
+\section*{Reproducibility}
+Frozen configurations and rollout JSONs are under \texttt{experiments/}, in \texttt{oracle-multiport-sweep} and \texttt{owm-vs-oracle}, respectively.
+The OWM revision is \texttt{3ef1bd3ca30496deb6a91db15b13dbc1f1f349f7} and Quickdraw revision is \texttt{67c4158c14fbc3db79dd39ff899c3d46c0cc4a45}.
+Matched runs record simulator-view videos at 3\,fps and OWM reconstructions at 4\,fps.
+Median recorded rollout times were 358\,s for the oracle and 1,534\,s for OWM, including video recording.
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

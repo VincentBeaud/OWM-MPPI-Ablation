@@ -7,7 +7,7 @@ through the rollout model, and returns their reward-weighted average.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -164,6 +164,7 @@ class DirectMPPI:
         stagnation_escape_distance_m: float = 1.0,
         stagnation_escape_weight: float = 3.0,
         simulation_steps_per_action: int = 1,
+        rollout_scoring: Literal["standard", "matched_endpoint"] = "standard",
     ):
         """Create a planner.
 
@@ -181,6 +182,8 @@ class DirectMPPI:
             raise ValueError("noise_hold_steps must be at least 1")
         if simulation_steps_per_action < 1:
             raise ValueError("simulation_steps_per_action must be at least 1")
+        if rollout_scoring not in ("standard", "matched_endpoint"):
+            raise ValueError("invalid rollout scoring mode")
         if not np.isfinite(noise_distance_scale_m) or noise_distance_scale_m <= 0:
             raise ValueError("noise_distance_scale_m must be finite and positive")
         if not np.isfinite(noise_min_scale) or not 0 < noise_min_scale <= 1:
@@ -223,6 +226,7 @@ class DirectMPPI:
         self.rollout_model = rollout_model
         self.cfg = cfg
         self.simulation_steps_per_action = simulation_steps_per_action
+        self.rollout_scoring = rollout_scoring
         self.noise_hold_steps = noise_hold_steps
         self.noise_distance_scale_m = float(noise_distance_scale_m)
         self.noise_min_scale = float(noise_min_scale)
@@ -357,6 +361,10 @@ class DirectMPPI:
                 )
                 if model_step_repeat > 1:
                     term_values = term_values.at[:10].multiply(model_step_repeat)
+                    progress_index = DockingRewardTerms._fields.index("progress")
+                    term_values = term_values.at[progress_index].set(
+                        reward_terms.progress
+                    )
                 reward = jnp.sum(term_values)
                 terminated = (
                     (events.collision & cfg.collision_terminates)
@@ -411,6 +419,31 @@ class DirectMPPI:
         self._score_model_candidates = jax.jit(
             jax.vmap(score_model_sequence, in_axes=(None, 0, 0, None, None))
         )
+
+        if rollout_scoring == "matched_endpoint" and hasattr(rollout_model, "step"):
+            def predict_endpoints(initial_state, actions, goal_pose):
+                def advance(state, action):
+                    def repeat_step(current, _):
+                        next_state, _ = rollout_model.step(current, action, goal_pose)
+                        return next_state, None
+
+                    next_state, _ = jax.lax.scan(
+                        repeat_step, state, xs=None, length=simulation_steps_per_action
+                    )
+                    return next_state, next_state
+
+                _, predicted = jax.lax.scan(advance, initial_state, actions)
+                return predicted
+
+            def score_endpoint_sequence(initial_state, actions, goal_pose, speed_cap_scale):
+                predicted = predict_endpoints(initial_state, actions, goal_pose)
+                return score_model_sequence(
+                    initial_state, actions, predicted, goal_pose, speed_cap_scale
+                )
+
+            self._score_endpoint_candidates = jax.jit(
+                jax.vmap(score_endpoint_sequence, in_axes=(None, 0, None, None))
+            )
 
     def plan(
         self,
@@ -520,6 +553,13 @@ class DirectMPPI:
                     jnp.asarray(state),
                     sampled_actions,
                     jnp.asarray(predicted_states),
+                    jnp.asarray(goal_pose),
+                    distance_noise_scale,
+                )
+            elif self.rollout_scoring == "matched_endpoint":
+                scores = self._score_endpoint_candidates(
+                    jnp.asarray(state),
+                    sampled_actions,
                     jnp.asarray(goal_pose),
                     distance_noise_scale,
                 )

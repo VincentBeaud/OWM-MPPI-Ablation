@@ -1,4 +1,5 @@
 import argparse
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -79,7 +80,7 @@ def test_create_environment_uses_profile_steps_as_environment_limit(monkeypatch)
         env_config_path=(
             root
             / "experiments"
-            / "parameter-tuning-1"
+            / "oracle-multiport-sweep"
             / "config"
             / "reward.toml"
         ),
@@ -106,12 +107,12 @@ def test_create_environment_uses_profile_steps_as_environment_limit(monkeypatch)
     assert cfg.reward_shaping == expected_cfg.reward_shaping
 
 
-def test_parameter_tuning_profile_configures_stagnation_and_close_in_noise():
+def test_sweep_profile_configures_stagnation_and_close_in_noise():
     root = Path(__file__).resolve().parents[1]
     profile = MPPIExperimentConfig.from_toml(
         root
         / "experiments"
-        / "parameter-tuning-1"
+        / "oracle-multiport-sweep"
         / "config"
         / "run.toml"
     )
@@ -261,3 +262,107 @@ def test_planning_loop_executes_each_action_for_configured_repeat_count():
 
     assert env.steps == 12
     assert result.completed_steps == 12
+
+
+def test_reduced_video_fps_keeps_model_context_on_action_boundaries():
+    class FakeEnvironment:
+        action_space = SimpleNamespace(shape=(6,))
+        metadata = {"render_fps": 20}
+
+        def __init__(self):
+            self.steps = 0
+
+        def step(self, action):
+            self.steps += 1
+            observation = state.copy()
+            observation[0] = self.steps
+            return observation, 0.0, False, False, {"success": False}
+
+        def render(self):
+            return self.steps
+
+    class FakeModel:
+        def __init__(self):
+            self.transitions = []
+
+        def initialize_context(self, *_args):
+            pass
+
+        def record_transition(self, action, observation, frame):
+            self.transitions.append((observation[0], frame))
+
+    class FakePlanner:
+        simulation_steps_per_action = 5
+
+        def __init__(self):
+            self.rollout_model = FakeModel()
+
+        def plan(self, *_args, **_kwargs):
+            return runner.MPPIResult(
+                actions=np.zeros((2, 6), dtype=np.float32),
+                returns=np.zeros(2, dtype=np.float32),
+                effective_sample_size=1.0,
+                best_candidate_terms={},
+                distance_noise_scale=1.0,
+                noise_scale=1.0,
+                speed_cap_m_s=1.0,
+                predicted_collision_rollouts=0,
+                collision_resampled=False,
+            )
+
+    state = np.array([10, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    env = FakeEnvironment()
+    planner = FakePlanner()
+    frames = []
+    writer = SimpleNamespace(append_data=frames.append)
+    cpu = jax.devices("cpu")[0]
+    settings = RunSettings(
+        profile=MPPIExperimentConfig(steps=10, horizon=2, chunk=2, target_port=None),
+        run_config_path=Path("run.toml"),
+        env_config_path=Path("reward.toml"),
+        experiment_name="video-fps-test",
+        render_path=Path("video.mp4"),
+        env_device="cpu",
+        video_fps=3,
+    )
+    runtime = RuntimeDevices(None, [cpu], "cpu", cpu)
+    start = runner.EpisodeStart(state, np.zeros(7), None, {}, 0)
+
+    runner.run_planning_loop(
+        env, planner, start, {"success": False}, settings, runtime, writer, runner.RunLogger()
+    )
+
+    assert frames == [7]
+    assert planner.rollout_model.transitions == [(5, 5), (10, 10)]
+
+
+def test_video_writer_rejects_frame_rate_above_simulator_rate(tmp_path):
+    env = SimpleNamespace(metadata={"render_fps": 20})
+    with pytest.raises(ValueError, match="video frame rate"):
+        runner.create_video_writer(env, tmp_path / "video.mp4", 21)
+
+
+def test_json_output_is_saved_without_video_and_not_overwritten(tmp_path):
+    settings = RunSettings(
+        profile=MPPIExperimentConfig(),
+        run_config_path=Path("run.toml"),
+        env_config_path=Path("reward.toml"),
+        experiment_name="json-test",
+        render_path=None,
+        json_path=tmp_path / "results" / "run.json",
+        env_device="cpu",
+    )
+    state = np.array([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    start = runner.EpisodeStart(state, np.zeros(7), None, {}, None)
+    result = runner.EpisodeResult(state, {"success": False}, 0, [], None)
+
+    runner.write_video_sidecar(
+        settings, ISSConfig(), {}, start, result, False, runner.RunLogger()
+    )
+    saved = json.loads(settings.json_path.read_text())
+    assert saved["video"] is None
+    assert saved["final_conditions"]["success"] is False
+    with pytest.raises(FileExistsError):
+        runner.write_video_sidecar(
+            settings, ISSConfig(), {}, start, result, False, runner.RunLogger()
+        )

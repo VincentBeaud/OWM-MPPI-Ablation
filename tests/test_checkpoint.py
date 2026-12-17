@@ -82,6 +82,18 @@ def test_rejects_unrecorded_checkpoint_step(tmp_path):
         load_run_checkpoint(log_path, 12)
 
 
+def test_default_run_config_uses_existing_sweep_profile():
+    project_root = Path(__file__).resolve().parents[1]
+    parser, args = parse_args(project_root, [])
+
+    settings = load_run_settings(args, parser)
+
+    assert settings.run_config_path == (
+        project_root / "experiments" / "oracle-multiport-sweep" / "config" / "run.toml"
+    )
+    assert settings.env_config_path.is_file()
+
+
 def test_cli_checkpoint_starts_from_saved_state_and_target(tmp_path):
     log_path = tmp_path / "run.json"
     write_run_log(log_path)
@@ -141,7 +153,7 @@ def test_render_without_path_uses_selected_experiment_results():
     freeze_config = (
         project_root
         / "experiments"
-        / "direct-mppi-freeze-2026-12-13"
+        / "oracle-multiport-sweep"
         / "config"
         / "run.toml"
     )
@@ -161,7 +173,20 @@ def test_render_without_path_uses_selected_experiment_results():
     assert settings.render_path == (
         project_root
         / "experiments"
-        / "direct-mppi-freeze-2026-12-13"
+        / "oracle-multiport-sweep"
         / "results"
         / "default-results-location-test.mp4"
     )
+
+
+def test_json_output_without_video_and_existing_output_rejected(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    output = tmp_path / "run.json"
+    parser, args = parse_args(root, ["--json-output", str(output)])
+    settings = load_run_settings(args, parser)
+    assert settings.json_path == output
+    assert settings.render_path is None
+
+    output.write_text("{}")
+    with pytest.raises(SystemExit):
+        load_run_settings(args, parser)

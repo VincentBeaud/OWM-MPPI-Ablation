@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -202,14 +203,19 @@ def build_reset_options(settings: RunSettings) -> dict[str, object]:
     return options
 
 
-def create_video_writer(env: gym.Env, render_path: Path | None) -> Any | None:
+def create_video_writer(
+    env: gym.Env, render_path: Path | None, video_fps: int | None = None
+) -> Any | None:
     """Create the optional MP4 writer after ensuring its parent directory exists."""
     if render_path is None:
         return None
+    fps = env.metadata["render_fps"] if video_fps is None else video_fps
+    if fps < 1 or fps > env.metadata["render_fps"]:
+        raise ValueError("video frame rate must be between 1 and the simulator frame rate")
     render_path.parent.mkdir(parents=True, exist_ok=True)
     return imageio.get_writer(
         render_path,
-        fps=env.metadata["render_fps"],
+        fps=fps,
         codec="libx264",
         pixelformat="yuv420p",
         macro_block_size=2,
@@ -356,6 +362,7 @@ def create_planner(
         stagnation_escape_distance_m=profile.stagnation_escape_distance_m,
         stagnation_escape_weight=profile.stagnation_escape_weight,
         simulation_steps_per_action=simulation_steps_per_action,
+        rollout_scoring=profile.rollout_scoring,
     )
 
 
@@ -429,6 +436,7 @@ def build_run_parameters(
             simulation_steps_per_action
         ),
         "simulation_steps_per_action": simulation_steps_per_action,
+        "rollout_scoring": profile.rollout_scoring,
     }
 
 
@@ -616,6 +624,9 @@ def run_planning_loop(
                 "step": completed_steps,
                 "actual_state": actual_state_log(state),
                 "best_return": float(result.returns.max()),
+                "return_min": float(result.returns.min()),
+                "return_std": float(result.returns.std()),
+                "effective_sample_size": result.effective_sample_size,
                 "best_candidate_terms": result.best_candidate_terms,
                 "distance_noise_scale": result.distance_noise_scale,
                 "noise_scale": result.noise_scale,
@@ -659,6 +670,7 @@ def run_planning_loop(
 
         for action_index, action in enumerate(result.actions[:count]):
             model_frame = None
+            model_frame_step = -1
             repeated_steps = min(
                 model_action_repeat, profile.steps - completed_steps
             )
@@ -673,13 +685,20 @@ def run_planning_loop(
                         f"stagnation escape {stagnation_event} "
                         f"at step {completed_steps}"
                     )
-                if video_writer is not None:
+                if video_writer is not None and (
+                    completed_steps * (settings.video_fps or env.metadata["render_fps"])
+                    // env.metadata["render_fps"]
+                    > (completed_steps - 1)
+                    * (settings.video_fps or env.metadata["render_fps"])
+                    // env.metadata["render_fps"]
+                ):
                     model_frame = env.render()
+                    model_frame_step = completed_steps
                     video_writer.append_data(model_frame)
                 if terminated or truncated:
                     break
             if hasattr(planner.rollout_model, "record_transition"):
-                if model_frame is None:
+                if model_frame is None or model_frame_step != completed_steps:
                     model_frame = env.render()
                 planner.rollout_model.record_transition(action, state, model_frame)
             if (
@@ -709,6 +728,8 @@ def run_planning_loop(
                 "terminated": bool(terminated),
                 "truncated": bool(truncated),
                 "success": info.get("success"),
+                "collision": info.get("collision"),
+                "escaped": info.get("escaped"),
             }
             logger.log(
                 f"episode ended at step {completed_steps}: "
@@ -752,11 +773,13 @@ def write_video_sidecar(
     logger: RunLogger,
     reconstruction_video_path: Path | None = None,
 ) -> None:
-    """Write configuration, episode diagnostics, and output beside the video."""
+    """Write configuration and episode diagnostics to the selected JSON path."""
     render_path = settings.render_path
-    if render_path is None:
+    json_path = settings.json_path
+    if json_path is None and render_path is not None:
+        json_path = render_path.with_suffix(".json")
+    if json_path is None:
         return
-    json_path = render_path.with_suffix(".json")
     run_log = {
         "environment": "ISS-Docking-v1",
         "experiment_name": settings.experiment_name,
@@ -776,12 +799,14 @@ def write_video_sidecar(
             "relative_velocity_m_s": result.state[3:6].tolist(),
             "success": final_success,
         },
-        "video": str(render_path),
+        "video": str(render_path) if render_path is not None else None,
         "printed_output": logger.messages,
     }
     if reconstruction_video_path is not None:
         run_log["owm_reconstruction_video"] = str(reconstruction_video_path)
-    json_path.write_text(json.dumps(run_log, indent=2) + "\n", encoding="utf-8")
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    with json_path.open("x", encoding="utf-8") as output:
+        output.write(json.dumps(run_log, indent=2) + "\n")
 
 
 def run_experiment(
@@ -792,6 +817,7 @@ def run_experiment(
     rollout_model: RolloutModel | BatchedRolloutModel | None = None,
 ) -> None:
     """Run MPPI with the environment dynamics or an injected rollout model."""
+    started_at = time.perf_counter()
     env, cfg = create_environment(settings, runtime, parser)
     video_writer = None
     reconstruction_video_writer = None
@@ -817,7 +843,7 @@ def run_experiment(
             initial_action = build_initial_action(settings, env)
         except ValueError as exc:
             parser.error(str(exc))
-        video_writer = create_video_writer(env, settings.render_path)
+        video_writer = create_video_writer(env, settings.render_path, settings.video_fps)
         start, initial_info = reset_episode(
             env,
             settings,
@@ -844,6 +870,8 @@ def run_experiment(
             start.target_port,
             planner.simulation_steps_per_action,
         )
+        if settings.render_path is not None:
+            parameters["video_fps"] = settings.video_fps or env.metadata["render_fps"]
         log_run_header(
             logger, settings, runtime, start, planner.simulation_steps_per_action
         )
@@ -859,6 +887,7 @@ def run_experiment(
             reconstruction_video_writer,
         )
         final_success = log_run_result(logger, result)
+        parameters["wall_time_seconds"] = time.perf_counter() - started_at
         if settings.render_path is not None:
             logger.log(f"video: {settings.render_path}")
             logger.log(
@@ -868,6 +897,9 @@ def run_experiment(
                 logger.log(
                     f"OWM reconstructed camera: {reconstruction_video_path}"
                 )
+        elif settings.json_path is not None:
+            logger.log(f"JSON log: {settings.json_path}")
+        if settings.render_path is not None or settings.json_path is not None:
             write_video_sidecar(
                 settings,
                 cfg,
