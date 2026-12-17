@@ -33,20 +33,20 @@ closest-approach metrics.
 
 The simulator is a separate repository. The controller needs the changes in
 [`patches/owm-envs-78696ac-mppi.patch`](patches/owm-envs-78696ac-mppi.patch);
-the unpatched base revision cannot load the frozen reward profiles. From a
-directory containing this checkout:
+the unpatched base revision cannot load the frozen reward profiles. Clone both
+repositories as siblings:
 
 ```bash
+git clone https://github.com/VincentBeaud/oracle-vs-owm.git
 git clone https://github.com/sisl/outofthisworldmodel-envs.git
 git -C outofthisworldmodel-envs checkout --detach 78696accd8eebdc0319e616dcc1e72308cd3bb48
 git -C outofthisworldmodel-envs lfs pull
-git -C outofthisworldmodel-envs apply ../OWM-MPPI-Ablation/patches/owm-envs-78696ac-mppi.patch
-cd OWM-MPPI-Ablation
+git -C outofthisworldmodel-envs apply ../oracle-vs-owm/patches/owm-envs-78696ac-mppi.patch
+cd oracle-vs-owm
 uv sync --project ../outofthisworldmodel-envs --python 3.14.4 --frozen
 ```
 
-These commands assume this checkout is named `OWM-MPPI-Ablation`; adjust the
-paths if it is named differently. Install [uv](https://docs.astral.sh/uv/)
+Adjust the paths if either checkout is named differently. Install [uv](https://docs.astral.sh/uv/)
 and Git LFS first. Rendering and OWM planning require the simulator's Git LFS
 assets. The compatibility patch contains upstream MIT-licensed changes; see
 its [license notice](patches/OWM-ENV-MIT-LICENSE.txt).
